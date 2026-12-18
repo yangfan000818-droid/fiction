@@ -1,9 +1,10 @@
-"""只读列出本地作品，按需在作品的 .history 里保存和恢复正文与大纲。"""
+"""读取本地作品、追加章节，按需保存和恢复正文与大纲。"""
 
 import hashlib
 import json
 import os
 import re
+import shlex
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -70,6 +71,106 @@ def list_works(*, language="zh"):
         except (OSError, ValueError) as error:
             works[folder.name] = {"error": str(error)}
     return works
+
+
+def current_work():
+    """返回唯一可接手的作品名。记录不可靠或候选不明时交给作者和 Agent 核对。"""
+    writing = []
+    waiting = []
+    for name, progress in list_works().items():
+        status = progress.get("recorded_status")
+        if status == "待写":
+            if progress["total"] or progress["issues"] or progress["record_matches"] is not None:
+                return None
+            waiting.append(name)
+        elif progress.get("record_matches") is not True:
+            return None
+        elif status == "创作中":
+            writing.append(name)
+        elif progress["resume"] or not progress["total"]:
+            return None
+        elif status == "待审稿":
+            waiting.append(name)
+        elif status != "已完稿":
+            return None
+    candidates = writing or waiting
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def writing_context(name=None, *, language="zh"):
+    """一次取本章材料。version 同时覆盖正文和大纲，revision 只覆盖正文。"""
+    from manuscript import chapter_material, inspect_progress
+
+    if name is None:
+        name = current_work()
+        if name is None:
+            return None
+    files, version = read_work(name)
+    story = files.get("story.md", "")
+    outline = files.get("outline.md", "")
+    progress = inspect_progress(story, outline, language=language, tail_chars=1201)
+    context = {"name": name, "version": version, "original_chars": len(story)}
+    for key in ("revision", "expected", "total", "recorded_status", "record_matches", "resume"):
+        context[key] = progress[key]
+    for key in ("issues", "warnings"):
+        notes = progress[key]
+        context[key] = notes[:3]
+        if len(notes) > 3:
+            context[key].append(f"另有 {len(notes) - 3} 条，请查完整进度。")
+    preferences = _ROOT.parent / "preferences.md"
+    if preferences.is_file():
+        prefs = _read(preferences)
+        if len(prefs) > 1600:
+            prefs = prefs[:800] + "\n…按需补读 preferences.md…\n" + prefs[-800:]
+        context["preferences"] = prefs
+    context.update(chapter_material(story, outline, progress["resume"]))
+    context["tail"] = progress["tail"][-1200:]
+    context["tail_truncated"] = len(progress["tail"]) > 1200
+    return context
+
+
+def chapter_brief(name=None):
+    """给执笔会话的短版材料。保留写入所需的双文件版本，省去重复的断点和指纹。"""
+    context = writing_context(name)
+    if not context:
+        return "请用 versions.list_works() 核对作品。"
+    point = context["resume"]
+    if (context["issues"] or not point or point["kind"] != "pending"
+            or context["recorded_status"] in ("待审稿", "已完稿")
+            or (context["total"] and context["record_matches"] is not True)):
+        return f"请转入写作规则，先核对进度。\n{context}"
+    lines = [
+        f"《{context['name']}》已写 {context['total']} 字，本次写第{point['number']}章。",
+        re.sub(r"(?m)^- 断点｜.*\n?", "", context["outline"]),
+        context.get("plan", ""),
+    ]
+    if context.get("preferences"):
+        lines.append("长期偏好\n" + context["preferences"])
+    for chapter, page in context.get("sources", {}).items():
+        lines.append(f"第{chapter}章原文\n{page['text']}")
+        if page["next"]:
+            lines.append(f"本章有后文，按需从 offset={page['next']} 补读。")
+    tail = context["tail"]
+    if tail:
+        # 长章尽量从完整段落开始，短章保留全文。
+        if context["tail_truncated"]:
+            parts = tail.rsplit("\n\n", 2)
+            if len(parts) > 1:
+                tail = "\n\n".join(parts[1:])
+        lines.append("上章结尾\n" + tail)
+    lines.extend(context["warnings"])
+    command = (
+        'import sys, versions; print("本章已保存，原稿与接续已核验。若作者要求的章节还有待写，继续取下一章材料，否则直接汇报。", '
+        f'versions.append_chapter({json.dumps(context["name"], ensure_ascii=False)}, '
+        f'sys.stdin.read(), expected_version="{context["version"]}"))'
+    )
+    lines.append(
+        "现在只需调用一次 bash，直接把本章写入下方命令。替换章名和正文，保留原样的版本号。"
+        "把早先的事实写成人物的记忆或动作，章号只用于标题和接续记录。\n"
+        f"PYTHONPATH=.agents/skills/write-fiction/scripts python3 -B -c {shlex.quote(command)} <<'STORY'\n"
+        f"## 第{point['number']}章 章名\n\n本章正文\nSTORY"
+    )
+    return "\n".join(line for line in lines if line)
 
 
 def _history(name):
@@ -174,33 +275,51 @@ def save_snapshot(name, *, expected_version):
         return _save(name, files, version)
 
 
+def _replace_work(name, current, target):
+    """持锁更新两个文件。失败时只回滚本次写入且未被再次修改的文件。"""
+    folder = _work(name)
+    expected = current.copy()
+    changed = []
+    try:
+        for filename in _FILES:
+            if current.get(filename) == target.get(filename):
+                continue
+            if read_work(name)[0] != expected:
+                raise ValueError("写入期间稿件发生变化，请重新核对。")
+            _replace(folder / filename, target.get(filename))
+            changed.append(filename)
+            if filename in target:
+                expected[filename] = target[filename]
+            else:
+                del expected[filename]
+        if read_work(name)[0] != target:
+            raise ValueError("写入后校验失败。")
+    except BaseException:
+        for filename in reversed(changed):
+            if read_work(name)[0].get(filename) == target.get(filename):
+                _replace(folder / filename, current.get(filename))
+        raise
+
+
+def append_chapter(name, chapter, *, expected_version, state="", clues=None, language="zh"):
+    """只追加计划中的下一章。接续与正文一同校验、写入，返回磁盘已核对的进度。"""
+    from manuscript import prepare_chapter
+
+    with _locked(name, expected_version) as (files, _):
+        story, outline, report = prepare_chapter(
+            files.get("story.md", ""), files.get("outline.md", ""), name, chapter,
+            state=state, clues=clues, language=language,
+        )
+        _replace_work(name, files, {"story.md": story, "outline.md": outline})
+        return report
+
+
 def restore_snapshot(name, snapshot, *, expected_version):
     """恢复整组文件。返回恢复前的快照编号，原稿为空或已经一致时返回 None。"""
     target = read_snapshot(name, snapshot)
-    folder = _work(name)
     with _locked(name, expected_version) as (current, version):
         if current == target:
             return None
         backup = _save(name, current, version) if current else None
-        expected = current.copy()
-        changed = []
-        try:
-            for filename in _FILES:
-                if current.get(filename) == target.get(filename):
-                    continue
-                if read_work(name)[0] != expected:
-                    raise ValueError("恢复期间稿件发生变化，请重新核对。")
-                _replace(folder / filename, target.get(filename))
-                changed.append(filename)
-                if filename in target:
-                    expected[filename] = target[filename]
-                else:
-                    del expected[filename]
-            if read_work(name)[0] != target:
-                raise ValueError("恢复后校验失败。")
-        except BaseException:
-            for filename in reversed(changed):
-                if read_work(name)[0].get(filename) == target.get(filename):
-                    _replace(folder / filename, current.get(filename))
-            raise
+        _replace_work(name, current, target)
         return backup
