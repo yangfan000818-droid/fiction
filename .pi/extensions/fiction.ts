@@ -41,13 +41,13 @@ interface Batch {
 async function delegate(ctx: ExtensionContext, role: Role, task: string, signal?: AbortSignal) {
     if (!ctx.model) throw new Error("请先在 Pi 中选择模型。");
     signal?.throwIfAborted();
-    const instructions = readFileSync(skill + "agents/fiction-" + role + ".md", "utf8");
+    const systemPrompt = readFileSync(skill + "agents/fiction-" + role + ".md", "utf8");
     const agent = new Agent({
         initialState: {
             model: ctx.model,
             thinkingLevel: ctx.thinkingLevel,
             tools: [],
-            systemPrompt: instructions.replace(/^---\r?\n[\s\S]*?\r?\n---\s*/, ""),
+            systemPrompt,
         },
         streamFn: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
     });
