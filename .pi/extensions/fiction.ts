@@ -10,6 +10,23 @@ import { Type } from "typebox";
 const skill = fileURLToPath(new URL("../../.agents/skills/write-fiction/", import.meta.url));
 const roles = ["planner", "writer", "reviewer"] as const;
 type Role = (typeof roles)[number];
+const subagentTimeoutMs = Number(process.env.FICTION_SUBAGENT_TIMEOUT_MS) || 180_000;
+const readOnlyBins = new Set(["ls", "grep", "rg", "wc", "head", "tail", "cat", "find", "cd", "echo", "pwd"]);
+
+interface SubagentMeta {
+    role: Role;
+    provider: string;
+    model: string;
+    thinkingLevel: string;
+    latencyMs: number;
+    usage: {
+        input: number;
+        output: number;
+        cacheRead: number;
+        cacheWrite: number;
+        totalTokens: number;
+    };
+}
 
 interface Chapter {
     name: string;
@@ -51,10 +68,19 @@ async function delegate(ctx: ExtensionContext, role: Role, task: string, signal?
         },
         streamFn: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
     });
+    const startedAt = Date.now();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        agent.abort();
+    }, subagentTimeoutMs);
     const abort = () => agent.abort();
     signal?.addEventListener("abort", abort, { once: true });
     try {
         await agent.prompt(task);
+        if (timedOut) {
+            throw new Error(role + " 响应超时（>" + Math.round(subagentTimeoutMs / 1000) + "s），未改写文件，请重试。");
+        }
         signal?.throwIfAborted();
         const reply = agent.state.messages.at(-1);
         if (reply?.role !== "assistant" || reply.stopReason !== "stop") {
@@ -62,17 +88,39 @@ async function delegate(ctx: ExtensionContext, role: Role, task: string, signal?
         }
         const text = contentText(reply.content, "").trim();
         if (!text) throw new Error(role + " 交稿为空。");
-        return text;
+        const usage = reply.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
+        const meta: SubagentMeta = {
+            role,
+            provider: reply.provider ?? ctx.model.provider ?? "",
+            model: reply.model ?? ctx.model.id ?? "",
+            thinkingLevel: ctx.thinkingLevel ?? "",
+            latencyMs: Date.now() - startedAt,
+            usage: {
+                input: usage.input ?? 0,
+                output: usage.output ?? 0,
+                cacheRead: usage.cacheRead ?? 0,
+                cacheWrite: usage.cacheWrite ?? 0,
+                totalTokens: usage.totalTokens ?? 0,
+            },
+        };
+        return { text, meta };
+    } catch (error) {
+        if (timedOut) {
+            throw new Error(role + " 响应超时（>" + Math.round(subagentTimeoutMs / 1000) + "s），未改写文件，请重试。");
+        }
+        throw error;
     } finally {
+        clearTimeout(timer);
         signal?.removeEventListener("abort", abort);
     }
 }
 
 // 稿件只经标准输入传递。校验和保存共用项目原有的 Python 规则。
-function manuscript(action: "chapter_packet" | "preview_chapter" | "append_chapter", args: object) {
+function manuscript(action: "chapter_packet" | "preview_chapter" | "append_chapter" | "work_version", args: object) {
     const script = `import json, sys, versions
 try:
-    result = versions.${action}(**json.load(sys.stdin))
+    args = json.load(sys.stdin)
+    result = {"version": versions.read_work(**args)[1]} if ${JSON.stringify(action)} == "work_version" else versions.${action}(**args)
     print(json.dumps(result, ensure_ascii=False))
 except (ValueError, OSError) as error:
     print(json.dumps({"error": str(error)}, ensure_ascii=False))`;
@@ -85,12 +133,67 @@ except (ValueError, OSError) as error:
     return result;
 }
 
-function response(text: string) {
-    return { content: [{ type: "text" as const, text }], details: {} };
+function response(text: string, details: Record<string, unknown> = {}) {
+    return { content: [{ type: "text" as const, text }], details };
 }
 
 function recordLine(text?: string) {
     return text?.trim().replace(/\s*[\r\n]+\s*/g, "；");
+}
+
+function isReadOnlyBash(command: unknown): boolean {
+    if (typeof command !== "string") return false;
+    const stripped = command.replace(/(?:^|\s)2>(?:&1|\/dev\/null)(?=\s|$)/g, " ").trim();
+    if (!stripped || /[><`\r\n]|\$\(|\$\{|(?:^|[^&])&(?:$|[^&])/.test(stripped)) return false;
+
+    const segments: string[] = [];
+    let current = "";
+    let quote: "'" | '"' | null = null;
+    for (let i = 0; i < stripped.length; i++) {
+        const ch = stripped[i];
+        if (quote) {
+            current += ch;
+            if (ch === "\\" && quote === '"' && i + 1 < stripped.length) {
+                current += stripped[++i];
+            } else if (ch === quote) {
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === "'" || ch === '"') {
+            quote = ch;
+            current += ch;
+        } else if (ch === "\\" && i + 1 < stripped.length) {
+            current += ch + stripped[++i];
+        } else if (ch === ";" || ch === "|") {
+            segments.push(current.trim());
+            current = "";
+        } else if (ch === "&" && stripped[i + 1] === "&") {
+            segments.push(current.trim());
+            current = "";
+            i++;
+        } else {
+            current += ch;
+        }
+    }
+    if (quote) return false;
+    segments.push(current.trim());
+    if (segments.some(seg => !seg)) return false;
+
+    for (const seg of segments) {
+        const tokens = seg.match(/(?:"(?:\\.|[^"])*"|'[^']*'|\\.|[^\s"'])+/g)
+            ?.map(tok => tok.replace(/['"]/g, ""));
+        if (!tokens || tokens.length === 0) return false;
+        const bin = tokens[0];
+        if (!readOnlyBins.has(bin)) return false;
+        if (bin === "find" && tokens.some(a => /^-(?:exec|execdir|ok|okdir|delete|fls|fprint|fprint0|fprintf)$/.test(a))) {
+            return false;
+        }
+        if (bin === "rg" && tokens.some(a => /^--pre(?:-glob)?(?:=|$)/.test(a))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 export default function fiction(pi: ExtensionAPI) {
@@ -105,6 +208,7 @@ export default function fiction(pi: ExtensionAPI) {
     }
     pi.on("session_start", reset);
     pi.on("session_tree", reset);
+    pi.on("session_compact", reset);
     pi.on("message_start", ({ message }) => {
         if (message.role !== "user") return;
         // 等用户消息实际进入对话时再切换范围，兼顾写作中插入的暂停和后续指令。
@@ -114,15 +218,19 @@ export default function fiction(pi: ExtensionAPI) {
             batch.phase = "writing";
         }
     });
-    // 同一轮续写只经 save 同步正文和断点。新任务和全篇审读沿用宿主工具。
+    // 同一轮续写只经 save 同步正文和断点。新任务和全篇审读沿用宿主工具，草稿期间放行只读 bash 查证。
     pi.on("tool_call", event => {
         if (prompt || !batch || batch.phase === "review") return;
         if (!["edit", "write", "bash", "powershell"].includes(event.toolName)) return;
         if (batch.phase === "held") return { block: true, reason: "草稿待核，已暂停保存。", terminate: true };
+        if (batch.phase !== "done" && event.toolName === "bash"
+            && isReadOnlyBash((event.input as { command?: unknown } | undefined)?.command)) {
+            return;
+        }
         const reason = batch.phase === "done"
             ? "本次续写已完成。按保存回执汇报，遗留疑点列为待核。"
-            : "草稿全文见上次返回，仅在内存中。查大纲用 read manuscripts/" + batch.name +
-                "/outline.md。修改和保存用 fiction_chapter 的 revise、save。";
+            : "草稿全文见上次返回，仅在内存中。查前文或大纲用 read manuscripts/" + batch.name +
+                "/story.md、outline.md。修改和保存用 fiction_chapter 的 revise、save。";
         return { block: true, reason };
     });
 
@@ -137,7 +245,8 @@ export default function fiction(pi: ExtensionAPI) {
             task: Type.String({ description: "任务和必要原文。子代理看不到主会话和文件。", minLength: 1 }),
         }),
         async execute(_id, { role, task }, signal, _update, ctx) {
-            return response(await delegate(ctx, role, task, signal));
+            const result = await delegate(ctx, role, task, signal);
+            return response(result.text, { subagent: result.meta });
         },
     });
 
@@ -147,7 +256,7 @@ export default function fiction(pi: ExtensionAPI) {
         promptSnippet: "续写小说，自动选作取材、执笔、审稿，主编按编号保存",
         description: "分章续写。draft 自动取下一章材料、执笔、计数、独立审稿。主编核实后用 save 保存，确需修改时用 revise 退修复审。",
         promptGuidelines: [
-            "续写已有小说时直接调用 fiction_chapter 的 draft。它会自动选择唯一作品、读取大纲和章尾。省去前置的 bash 和 read。",
+            "续写已有小说时直接调用 fiction_chapter 的 draft。它会自动选作并读取大纲、偏好与相关前文，省去前置 bash 和 read；作品目录只有 outline.md 和 story.md，没有 chapters/ 或 state.md。",
             "fiction_chapter 每次只处理一章。按保存回执确认本次剩余章数，达到范围后立即汇报。",
         ],
         executionMode: "sequential",
@@ -181,10 +290,19 @@ export default function fiction(pi: ExtensionAPI) {
             if (current && args.name && args.name !== current.name) {
                 throw new Error("本次续写已选定《" + current.name + "》，请核对作品。");
             }
-            const chapter: Chapter = current && previous && args.action !== "draft" ? previous.chapter :
+            const reused = Boolean(current && previous && args.action !== "draft");
+            const chapter: Chapter = reused ? previous!.chapter :
                 manuscript("chapter_packet", { name: current?.name ?? args.name ?? previous?.chapter.name, request: prompt });
             if (args.action !== "draft" && chapter.version !== previous?.chapter.version) {
+                reset();
                 throw new Error("正文或大纲已变化，请重新核对。");
+            }
+            if (args.action === "revise" && reused) {
+                const disk = manuscript("work_version", { name: chapter.name });
+                if (disk.version !== previous?.chapter.version) {
+                    reset();
+                    throw new Error("正文或大纲已变化，请重新核对。");
+                }
             }
             // 仅在首次取材时确定截止章。退修、保存失败、再次取材都沿用该范围。
             batch = current ?? { name: chapter.name, stop: chapter.stop, saved: 0, added: 0, phase: "writing" };
@@ -195,10 +313,18 @@ export default function fiction(pi: ExtensionAPI) {
                 return response("已到本次指定的第" + batch.stop + "章。请停止派稿，核对进度并汇报。");
             }
             if (args.action === "save" && previous) {
-                const receipt = manuscript("append_chapter", {
-                    name: chapter.name, expected_version: chapter.version,
-                    chapter: previous.text, state: recordLine(args.state), clues: recordLine(args.clues),
-                });
+                let receipt;
+                try {
+                    receipt = manuscript("append_chapter", {
+                        name: chapter.name, expected_version: chapter.version,
+                        chapter: previous.text, state: recordLine(args.state), clues: recordLine(args.clues),
+                    });
+                } catch (error) {
+                    if (error instanceof Error && error.message.includes("正文或大纲已变化")) {
+                        reset();
+                    }
+                    throw error;
+                }
                 draft = undefined;
                 batch.phase = "writing";
                 batch.saved++;
@@ -229,31 +355,44 @@ export default function fiction(pi: ExtensionAPI) {
             }
             const request = revision?.request ?? args.request ?? "";
             const heading = "## 第" + chapter.number + "章 章名";
+            const originalHeading = revision?.text.match(/^## [^\r\n]+/)?.[0];
             const brief = chapter.material + "\n作者本章要求：" + request;
             const rewrite = revision ? "\n原稿实测 " + revision.length + " 字：\n" + revision.text +
                 "\n按以下意见修订，遵守大纲的停点和作者指定篇幅：\n" + args.request : "";
+            const writerRule = revision
+                ? "\n只返回这一章，保留原标题「" + (originalHeading ?? heading) + "」（除非修订意见明确要求改标题），另起段写正文。"
+                : "\n只返回这一章，以「" + heading + "」开头，替换章名（大纲已定章名时沿用），另起段写正文。默认约 700 字（通常 600～850 字），作者另有要求从其约定。";
             update?.(response("执笔中 · 第" + chapter.number + "章"));
-            const text = await delegate(ctx, "writer", brief + rewrite +
-                "\n只返回这一章，以「" + heading + "」开头，替换章名，另起段写正文。", signal);
+            const written = await delegate(ctx, "writer", brief + rewrite + writerRule, signal);
+            const text = written.text;
             if (/^\s*(?:state|clues)\s*=/m.test(text)) throw new Error("执笔稿夹带接续参数，请重新派稿。");
             const check = manuscript("preview_chapter", {
                 name: chapter.name, expected_version: chapter.version, chapter: text,
             });
             update?.(response("独立审稿中 · 实测 " + check.added + " 字"));
-            const review = await delegate(ctx, "reviewer", "待审正文：\n" + text + "\n核对材料：\n" + brief +
+            const reviewed = await delegate(ctx, "reviewer", "待审正文：\n" + text + "\n核对材料：\n" + brief +
                 "\n本章实测 " + check.added + " 字。只报有原句依据的情节矛盾或偏离停点之处，限 150 字，无则答通过。", signal);
+            const review = reviewed.text;
+            const lengthNote = (check.added > 850 || check.added < 600)
+                ? ["篇幅提示：本章实测 " + check.added + " 字，偏离默认 600～850 字常规区间；如无作者指定篇幅或高潮需要，可在退修时顺带收紧，勿仅因小幅偏差反复退修。"]
+                : [];
             draft = { id: randomUUID().slice(0, 8), chapter, request, text, length: check.added };
             batch.phase = revision ? "revised" : "writing";
             return response([
                 "《" + chapter.name + "》草稿 id=" + draft.id + "，实测 " + check.added + " 字。尚未保存。",
-                "草稿仅在内存中，直接核对下文全文。需要补读大纲时用 read manuscripts/" + chapter.name + "/outline.md。",
+                "草稿仅在内存中，直接核对下文全文。补读前文或大纲用 read manuscripts/" + chapter.name + "/story.md、outline.md。",
                 ...(chapter.plan ? ["本章计划", chapter.plan] : []),
                 ...(chapter.following ? ["留给下一章", chapter.following] : []),
-                text, ...check.warnings, "独立审稿意见", review,
+                text, ...check.warnings, ...lengthNote, "独立审稿意见", review,
                 "先核实计划中的数量、位置、交接和停点，符合要求才用 save 和本次 id 保存。" + (revision
                     ? "已经退修一轮。仍有关键矛盾时暂停并说明。"
                     : "退修时以本章计划和作者要求为准，合并确证的问题一次 revise。"),
-            ].join("\n"));
+            ].join("\n"), {
+                id: draft.id,
+                chapter: chapter.number,
+                length: check.added,
+                subagents: [written.meta, reviewed.meta],
+            });
         },
     });
 }
