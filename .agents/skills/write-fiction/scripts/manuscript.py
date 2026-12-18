@@ -1,4 +1,4 @@
-"""供写作 Agent 在内存中核对 Markdown 正文。"""
+"""供写作 Agent 核对 Markdown 正文和定位接续位置。"""
 
 import hashlib
 import re
@@ -97,13 +97,14 @@ def _check_total(total, target, draft, issues):
 
 _EXTRA = re.compile(r"^(?:序章|序言|序幕|楔子|引子|尾声|终章|终曲|后记|番外|Prologue|Epilogue)(?!\w)", re.I)
 _NOTE = (
-    r"(?:此处)?(?:待补(?![偿办])(?:充|写)?|待写(?!入)|占位(?:符)?(?!\w)|"
+    r"(?:此处)?(?:待补(?![票偿办缴发贴考课签齐救助货款])(?:充|写)?|待写(?!入)|占位(?:符)?(?!\w)|"
     r"未完待续|(?:TODO|TBD)(?![a-z]))"
 )
 _NOTE_IN_COMMENT = re.compile(_NOTE, re.I)
 _PLACEHOLDER = re.compile(
     rf"[【（［\[(][ \t]*{_NOTE}[^】）］\])\n]*[】）］\])]|"
-    rf"^{_NOTE}(?:[：:].*|[。.…]*)$", re.I | re.M
+    rf"^(?:(?:标题|章名)[：: ]*)?{_NOTE}(?:标题|章名|人物|对白|段落|场景|结尾)?"
+    rf"(?:[：:].*|[。.…]*)$", re.I | re.M
 )
 _WRITING_NOTE = re.compile(
     r"^(?:以上[是为]|以下[是为]|下面是)(?:本章|这章|第.{1,6}章|小说|故事|正文|按.{1,20}要求)|"
@@ -138,8 +139,27 @@ def _check_prose(prose, label, paragraphs, warnings):
     for left, right in ("“”", "‘’", "「」", "『』", "（）", "《》"):
         if punctuation.count(left) != punctuation.count(right):
             warnings.append(f"{label} 的 {left}{right} 数量不匹配，请核对标点。")
-    if not re.search(r"""[。！？…!?\.][’”」』）》】)'"]*$""", prose):
-        warnings.append(f"{label} 末句可能截断，请回读「{prose[-24:]}」。")
+
+
+def _point(kind, number=None, anchor=""):
+    return {"kind": kind, "number": number, "anchor": anchor}
+
+
+def _check_placeholders(title, prose, number, incomplete, issues):
+    caption = re.sub(r"^(?:第\s*\S+?\s*章|Chapter\s+\d+)[\s：:]*", "", title, flags=re.I)
+    title_note = _PLACEHOLDER.search(caption)
+    notes = list(_PLACEHOLDER.finditer(prose))
+    if title_note or notes:
+        issues.append(f"{title} 含有待补内容。")
+    if title_note:
+        incomplete.append(_point("title", number, title))
+    if not notes:
+        return prose, False
+    for note in notes:
+        start = max(0, note.start() - 24)
+        incomplete.append(_point("placeholder", number, prose[start:note.end() + 24]))
+    rest = prose[notes[-1].end():]
+    return _PLACEHOLDER.sub("", prose).strip(), not any(c.isalnum() for c in rest)
 
 
 def _check_progress(numbers, expected, draft, issues):
@@ -154,7 +174,9 @@ def _check_progress(numbers, expected, draft, issues):
 
 def inspect_story(text, expected, *, minimum=1, maximum=None, language="zh", target=None, draft=False):
     """expected 为计划章数，target 为全文约数或区间。草稿模式将后续待写章列入 pending。"""
-    if expected < 1 or minimum < 1 or (maximum is not None and maximum < minimum):
+    if expected is None and not draft:
+        raise ValueError("完稿检查需要计划章数。")
+    if (expected is not None and expected < 1) or minimum < 1 or (maximum is not None and maximum < minimum):
         raise ValueError("请检查计划章数和单章篇幅范围。")
     if language not in ("zh", "en"):
         raise ValueError("计数方式应为 zh 或 en。")
@@ -166,12 +188,21 @@ def inspect_story(text, expected, *, minimum=1, maximum=None, language="zh", tar
     sections = re.split(r"(?m)^##(?:[ \t]+([^\n]*))?$", _markdown(text, issues, warnings))
     preface = sections[0].strip()
     chapters = list(zip(sections[1::2], sections[2::2]))
+    known_plan = expected is not None
+    if not known_plan:
+        # 旧稿只检查已有章号之间的缺口，避免拿误写为章号的年份生成上千条待写提示。
+        numbers = (_chapter_number(title or "") for title, _ in chapters)
+        expected = max((n for n in numbers if n and n < 1000), default=1)
     if expected == 1 and preface and all(_EXTRA.match(title or "") for title, _ in chapters):
         chapters.insert(0, ("第1章", preface))
     elif preface:
         issues.append("首章前有独立文字，请另核对引子或缺失的章名。")
         chapters.insert(0, ("引子", preface))
 
+    check_structure = bool(issues) or "\ufffd" in text
+    incomplete = []
+    previous = 0
+    chapter_tail = ""
     lengths = []
     numbers = []
     total = 0
@@ -180,29 +211,42 @@ def inspect_story(text, expected, *, minimum=1, maximum=None, language="zh", tar
     for position, (heading, body) in enumerate(chapters, 1):
         title = (heading or "").strip()
         label = title or f"第 {position} 个章节"
-        caption = re.sub(r"^(?:第\s*\S+?\s*章|Chapter\s+\d+)[\s：:]*", "", title, flags=re.I)
-        prose = _plain_text(body)
-        if _PLACEHOLDER.search(prose) or _PLACEHOLDER.search(caption):
-            issues.append(f"{label} 含有待补内容。")
-            prose = _PLACEHOLDER.sub("", prose).strip()
-        count = _length(prose, language) if any(c.isalnum() for c in prose) else 0
-        total += count
-        if not _EXTRA.match(title):
+        number = None
+        extra = _EXTRA.match(title)
+        if not extra:
             number = _chapter_number(title)
             numbers.append(number)
-            lengths.append(count)
             if number is None:
                 issues.append(f"第 {position} 个标题缺少可核对的章号，请对照大纲。")
+            if number is None or not previous < number <= expected:
+                check_structure = True
+            else:
+                for gap in range(previous + 1, number):
+                    incomplete.append(_point("missing", gap, chapter_tail))
+                previous = number
+
+        prose, trailing_note = _check_placeholders(label, _plain_text(body), number, incomplete, issues)
+        count = _length(prose, language) if any(c.isalnum() for c in prose) else 0
+        total += count
+        tail = prose.rsplit("\n", 1)[-1][-64:]
+        if not extra:
+            chapter_tail = tail
+            lengths.append(count)
             if count and (count < minimum or (maximum is not None and count > maximum)):
                 issues.append(f"{label} 的实测篇幅为 {count}，超出指定范围。")
         if not count:
             issues.append(f"{label} 正文为空或仅含符号。")
+            if not trailing_note:
+                incomplete.append(_point("empty", number, label))
             continue
         content = " ".join(prose.split()) if language == "en" else "".join(prose.split())
         if content in seen:
             issues.append(f"{label} 与 {seen[content]} 整章重复。")
         seen[content] = label
         _check_prose(prose, label, paragraphs, warnings)
+        if not trailing_note and not re.search(r"""[。！？…!?.][’”」』）》】)'"]*$""", prose):
+            warnings.append(f"{label} 末句可能截断，请回读「{prose[-24:]}」。")
+            incomplete.append(_point("possible_cut", number, tail))
 
     typical = median_high([count for count in lengths if count]) if any(lengths) else 0
     for number, count in zip(numbers, lengths):
@@ -214,16 +258,63 @@ def inspect_story(text, expected, *, minimum=1, maximum=None, language="zh", tar
         _check_total(total, target, draft, issues)
     if "\ufffd" in text:
         issues.append("稿件中出现了损坏的字符。")
+    if check_structure:
+        resume = _point("check_structure")
+    elif incomplete:
+        resume = incomplete[0]
+    elif known_plan and previous < expected:
+        resume = _point("pending", previous + 1, chapter_tail)
+    else:
+        resume = None
     return {
         "revision": _revision(text),
         "numbers": numbers,
         "lengths": lengths,
         "total": total,
         "missing": missing,
-        "pending": pending,
+        "pending": pending if known_plan else [],
+        "incomplete": incomplete,
+        "resume": resume,
         "issues": issues,
         "warnings": warnings,
     }
+
+
+def _planned_chapters(outline):
+    counts = set()
+    for value in re.findall(
+        r"(?m)^[ \t*-]*(?:计划(?:章数)?|全篇|全书)[ \t：:]*"
+        r"(单篇|不分章|[0-9一二三四五六七八九十]{1,3}[ \t]*章)", outline
+    ):
+        count = 1 if value in ("单篇", "不分章") else _chapter_number("第" + value)
+        if count:
+            counts.add(count)
+    return counts.pop() if len(counts) == 1 else None
+
+
+def inspect_progress(text, outline, expected=None, *, language="zh"):
+    """旧稿计划不明时只查现有章节。record_matches 为 None 表示版本待核。"""
+    if expected is None:
+        expected = _planned_chapters(outline)
+    result = inspect_story(text, expected, language=language, draft=True)
+    result["expected"] = expected
+    lines = [line.strip() for line in outline.splitlines()]
+    records = [line for line in lines if line.startswith("- 断点｜")]
+    result["recorded_status"] = None
+    result["record_matches"] = None
+    if len(records) == 1:
+        result["recorded_status"] = records[0].split("｜")[1].strip() or None
+        revision = re.search(r"｜\s*revision=([0-9a-fA-F]{64})$", records[0])
+        if revision:
+            result["record_matches"] = revision[1].lower() == result["revision"]
+    if result["recorded_status"] in ("已完稿", "待审稿") and (result["resume"] or not result["total"]):
+        result["warnings"].append("接续记录显示已写到结局，请核对正文断点与有意留白。")
+    for line in lines:
+        if line.startswith("- 现状｜"):
+            for quote in re.findall(r"「([^「」]+)」", line):
+                if quote not in text:
+                    result["warnings"].append(f"接续引文未在正文中找到，请复核「{quote}」。")
+    return result
 
 
 def check_edit(before, after, passage, *, expected_revision=None):
