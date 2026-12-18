@@ -129,21 +129,28 @@ def writing_context(name=None, *, language="zh"):
     return context
 
 
-def chapter_brief(name=None):
-    """给执笔会话的短版材料。保留写入所需的双文件版本，省去重复的断点和指纹。"""
+def chapter_packet(name=None, *, request=""):
+    """主编保留版本号，只把 material 交给子代理。异常时不派稿。"""
+    from manuscript import chapter_limit
+
     context = writing_context(name)
     if not context:
-        return "请用 versions.list_works() 核对作品。"
+        raise ValueError("请用 versions.list_works() 核对作品。")
     point = context["resume"]
     if (context["issues"] or not point or point["kind"] != "pending"
             or context["recorded_status"] in ("待审稿", "已完稿")
             or (context["total"] and context["record_matches"] is not True)):
-        return f"请转入写作规则，先核对进度。\n{context}"
+        raise ValueError(f"请转入写作规则，先核对进度。\n{context}")
     lines = [
         f"《{context['name']}》已写 {context['total']} 字，本次写第{point['number']}章。",
         re.sub(r"(?m)^- 断点｜.*\n?", "", context["outline"]),
-        context.get("plan", ""),
     ]
+    # 长大纲只补回被省略的计划，下一章的动作留到下一次派稿。
+    plan = context.get("plan", "")
+    following = context.get("following", "")
+    for section in (plan, following):
+        if section and section not in context["outline"]:
+            lines.append(section)
     if context.get("preferences"):
         lines.append("长期偏好\n" + context["preferences"])
     for chapter, page in context.get("sources", {}).items():
@@ -159,18 +166,32 @@ def chapter_brief(name=None):
                 tail = "\n\n".join(parts[1:])
         lines.append("上章结尾\n" + tail)
     lines.extend(context["warnings"])
+    return {
+        "name": context["name"], "version": context["version"], "number": point["number"],
+        "stop": chapter_limit(request, point["number"]),
+        "plan": plan, "following": following,
+        "material": "\n".join(line for line in lines if line),
+    }
+
+
+def chapter_brief(name=None):
+    """兼容单会话，给主编附上带版本号的保存命令。"""
+    try:
+        context = chapter_packet(name)
+    except ValueError as error:
+        return str(error)
     command = (
         'import sys, versions; print("本章已保存，原稿与接续已核验。若作者要求的章节还有待写，继续取下一章材料，否则直接汇报。", '
         f'versions.append_chapter({json.dumps(context["name"], ensure_ascii=False)}, '
         f'sys.stdin.read(), expected_version="{context["version"]}"))'
     )
-    lines.append(
-        "现在只需调用一次 bash，直接把本章写入下方命令。替换章名和正文，保留原样的版本号。"
+    return (
+        context["material"] + "\n"
+        "主编审定后用下方命令保存。替换章名和正文，保留原样的版本号。"
         "把早先的事实写成人物的记忆或动作，章号只用于标题和接续记录。\n"
         f"PYTHONPATH=.agents/skills/write-fiction/scripts python3 -B -c {shlex.quote(command)} <<'STORY'\n"
-        f"## 第{point['number']}章 章名\n\n本章正文\nSTORY"
+        f"## 第{context['number']}章 章名\n\n本章正文\nSTORY"
     )
-    return "\n".join(line for line in lines if line)
 
 
 def _history(name):
@@ -299,6 +320,19 @@ def _replace_work(name, current, target):
             if read_work(name)[0].get(filename) == target.get(filename):
                 _replace(folder / filename, current.get(filename))
         raise
+
+
+def preview_chapter(name, chapter, *, expected_version, state="", clues=None, language="zh"):
+    """审稿前按正式保存的规则试排并计数，不写文件或创建历史目录。"""
+    from manuscript import prepare_chapter
+
+    files, version = read_work(name)
+    if version != expected_version:
+        raise ValueError("正文或大纲已变化，请重新核对。")
+    return prepare_chapter(
+        files.get("story.md", ""), files.get("outline.md", ""), name, chapter,
+        state=state, clues=clues, language=language,
+    )[2]
 
 
 def append_chapter(name, chapter, *, expected_version, state="", clues=None, language="zh"):
