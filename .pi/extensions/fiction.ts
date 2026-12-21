@@ -101,7 +101,18 @@ interface ChapterDetails {
 }
 
 function isReviewPass(text: string): boolean {
-    return /^通过[。.!！\s，,：:;；]*(?:(?:无|没有(?:任)?何?)(?:实质)?问题[。.!！\s]*)?$/.test(text.trim());
+    const review = text.trim().replace(/^#{1,6}[ \t]+/gm, "").replace(/\*\*|__/g, "")
+        .replace(/^审稿意见[：:]?\s*\n+/, "").trim();
+    const pass = /^通过[。.!！\s，,：:;；]*(?:(?:无|没有(?:任)?何?)(?:实质)?问题[。.!！\s]*)?$/;
+    if (pass.test(review)) return true;
+
+    // 有的审稿人会在通过结论后列出已核实的修订。保留仍有疑点的备注。
+    const concern = /[不未]通过|待(?:复?核|主编|修)|存疑|[仍尚][有需未]|未解决|需要?[改修补调]|建议|但|不过|然而/;
+    if (concern.test(review)) return false;
+    const [verdict, note] = review.split(/\s*\n\s*/);
+    const resolved = /^(?:[一二三两\d]+处)?修订均已(?:落实|落地)[，,]\s*/;
+    if (resolved.test(verdict)) return pass.test(verdict.replace(resolved, ""));
+    return pass.test(verdict) && /^无实质问题[：:。.!！]?$/.test((note ?? "").replace(resolved, ""));
 }
 
 function hasPositiveWritingCue(text: string): boolean {
@@ -503,12 +514,20 @@ export default function fiction(pi: ExtensionAPI) {
         };
     }
 
-    // 同一份稿件反复撞到流程限制时，结束本轮工具调用，等待新的用户指令。
-    function blocked(reason: string) {
+    // 宿主工具和分章工具共用重试次数，换工具也能结束反复被拦截的调用。
+    function blockCall(reason: string) {
         const terminate = ++blockedAttempts >= 3;
+        return { block: true, reason: reason + (terminate ? "重复操作已暂停。" : ""), terminate };
+    }
+
+    function blocked(reason: string) {
+        const { reason: message, terminate } = blockCall(reason);
         const current = draftStatus(terminate);
-        const message = reason + (terminate ? "重复操作已暂停。" : "") + (current?.hint ?? "");
-        return { ...response(message, { session_draft: current }), isError: true, terminate };
+        return { ...response(message + (current?.hint ?? ""), { session_draft: current }), isError: true, terminate };
+    }
+
+    function reporting() {
+        return batch?.phase === "done" && !prompt && !readOnlyTurn;
     }
 
     function reset() {
@@ -524,6 +543,14 @@ export default function fiction(pi: ExtensionAPI) {
     pi.on("session_tree", reset);
     // 同一会话的压缩只改变消息历史，仍按原范围和版本核对内存中的待审稿。
     pi.on("context", chapterContext);
+    // 到达停点后，仅在文字汇报的请求副本中移除工具声明。
+    pi.on("context_with_system", ({ messages }) => {
+        if (!reporting()) return;
+        return {
+            messages: messages.map(message => message.role === "system"
+                ? { ...message, toolsAdded: [], toolsRemoved: [] } : message),
+        };
+    });
     pi.on("message_start", ({ message }) => {
         if (message.role !== "user") return;
         // 等用户消息实际进入对话时再切换范围，兼顾写作中插入的暂停和后续指令。
@@ -560,22 +587,20 @@ export default function fiction(pi: ExtensionAPI) {
     });
     // 同一轮续写只经 save 同步正文和断点。新任务和全篇审读沿用宿主工具，草稿期间放行只读 bash 查证。
     pi.on("tool_call", event => {
+        if (reporting()) {
+            return blockCall("本次续写已完成，扩展已拦截 " + event.toolName + "，调用未执行。请停止调用工具，直接按保存回执汇报。");
+        }
         if (!["edit", "write", "bash", "powershell"].includes(event.toolName)) return;
         const command = (event.input as { command?: unknown } | undefined)?.command;
         if (readOnlyTurn) {
             if (event.toolName === "bash" && isReadOnlyBash(command)) return;
-            return { block: true, reason: "本轮只讨论或查询，不修改文件。" };
+            return blockCall("本轮只讨论或查询，已拦截 " + event.toolName + "，调用未执行。请用 read 或 progress 查证。");
         }
         if (prompt && !draft && !candidate) return;
         if (!batch || batch.phase === "review") return;
-        if (batch.phase !== "done" && event.toolName === "bash"
-            && isReadOnlyBash(command)) {
-            return;
-        }
-        const reason = batch.phase === "done"
-            ? "本次续写已完成。按保存回执汇报，遗留疑点列为待核。"
-            : "草稿全文见上次返回，仅在内存中。补读前文用 fiction_chapter 的 read 指定章号，修改和保存用 revise、save。";
-        return { block: true, reason };
+        if (event.toolName === "bash" && isReadOnlyBash(command)) return;
+        return blockCall("续写中已拦截 " + event.toolName + "，调用未执行。草稿全文见上次返回，仅在内存中。" +
+            "补读前文用 fiction_chapter 的 read 指定章号，修改和保存用 revise、save。");
     });
 
     pi.registerTool({
