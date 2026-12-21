@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { Agent } from "@earendil-works/pi-agent-core";
+import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
 import { contentText } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -10,7 +10,14 @@ import { Type } from "typebox";
 const skill = fileURLToPath(new URL("../../.agents/skills/write-fiction/", import.meta.url));
 const roles = ["planner", "writer", "reviewer"] as const;
 type Role = (typeof roles)[number];
-const subagentTimeoutMs = Number(process.env.FICTION_SUBAGENT_TIMEOUT_MS) || 180_000;
+function parsePositiveMs(value: string | undefined): number | undefined {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+const subagentIdleTimeoutMs =
+    parsePositiveMs(process.env.FICTION_SUBAGENT_IDLE_TIMEOUT_MS) ??
+    parsePositiveMs(process.env.FICTION_SUBAGENT_TIMEOUT_MS) ??
+    180_000;
 const readOnlyBins = new Set(["ls", "grep", "rg", "wc", "head", "tail", "cat", "find", "cd", "echo", "pwd"]);
 
 interface SubagentMeta {
@@ -54,7 +61,22 @@ interface Batch {
     phase: "writing" | "revised" | "held" | "done" | "review";
 }
 
+function hasStreamProgress(event: AgentEvent): boolean {
+    if (event.type === "message_start") {
+        return event.message.role === "assistant"
+            && event.message.stopReason !== "aborted"
+            && event.message.stopReason !== "error";
+    }
+    if (event.type === "message_update") {
+        const part = event.assistantMessageEvent;
+        if ("delta" in part) return part.delta.length > 0;
+        return part.type !== "error";
+    }
+    return false;
+}
+
 // 每次新建无工具的 Pi Agent，只传本次任务。沿用主会话的模型、路由与推理档位。
+// 按流式空闲超时保护：持续输出时不中断，仅在连续超过阈值无新内容时中止。
 async function delegate(ctx: ExtensionContext, role: Role, task: string, signal?: AbortSignal) {
     if (!ctx.model) throw new Error("请先在 Pi 中选择模型。");
     signal?.throwIfAborted();
@@ -70,16 +92,42 @@ async function delegate(ctx: ExtensionContext, role: Role, task: string, signal?
     });
     const startedAt = Date.now();
     let timedOut = false;
-    const timer = setTimeout(() => {
-        timedOut = true;
+    let finished = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clearIdleTimer = () => {
+        if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+        }
+    };
+    const resetIdleTimer = () => {
+        if (finished || timedOut) return;
+        clearIdleTimer();
+        timer = setTimeout(() => {
+            timedOut = true;
+            agent.abort();
+        }, subagentIdleTimeoutMs);
+    };
+    const idleTimeoutError = () =>
+        new Error(role + " 流式输出空闲超时（>" + Math.round(subagentIdleTimeoutMs / 1000) + "s 无新内容），未改写文件，请重试。");
+    const unsubscribe = agent.subscribe(event => {
+        if (hasStreamProgress(event)) {
+            resetIdleTimer();
+        } else if (event.type === "agent_end" || (event.type === "message_end" && event.message.role === "assistant")) {
+            clearIdleTimer();
+        }
+    });
+    const abort = () => {
+        finished = true;
+        clearIdleTimer();
         agent.abort();
-    }, subagentTimeoutMs);
-    const abort = () => agent.abort();
+    };
     signal?.addEventListener("abort", abort, { once: true });
+    resetIdleTimer();
     try {
         await agent.prompt(task);
         if (timedOut) {
-            throw new Error(role + " 响应超时（>" + Math.round(subagentTimeoutMs / 1000) + "s），未改写文件，请重试。");
+            throw idleTimeoutError();
         }
         signal?.throwIfAborted();
         const reply = agent.state.messages.at(-1);
@@ -106,11 +154,13 @@ async function delegate(ctx: ExtensionContext, role: Role, task: string, signal?
         return { text, meta };
     } catch (error) {
         if (timedOut) {
-            throw new Error(role + " 响应超时（>" + Math.round(subagentTimeoutMs / 1000) + "s），未改写文件，请重试。");
+            throw idleTimeoutError();
         }
         throw error;
     } finally {
-        clearTimeout(timer);
+        finished = true;
+        clearIdleTimer();
+        unsubscribe();
         signal?.removeEventListener("abort", abort);
     }
 }
