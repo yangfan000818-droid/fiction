@@ -1,0 +1,274 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-labelledby="title desc">
+  <title id="title">单章写作与落盘流程</title>
+  <desc id="desc">章节依次经过按需取材、执笔候选、本地校验、独立审稿、主编核实和原子保存；确证问题会进入定向退修并回到本地校验。审稿调用失败或截断会缓存候选，二次退修会暂停保存。</desc>
+  <style>
+    svg {
+      --canvas: #f8fafc;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --edge: #64748b;
+      --accent: #7c3aed;
+      --label-bg: #f8fafc;
+      --note-fill: #ffffff;
+      --note-accent: #e2e8f0;
+      --gather-fill: #f1f5f9;
+      --gather-stroke: #64748b;
+      --draft-fill: #eff6ff;
+      --draft-stroke: #3b82f6;
+      --check-fill: #ecfdf5;
+      --check-stroke: #10b981;
+      --review-fill: #fff7ed;
+      --review-stroke: #f97316;
+      --verify-fill: #ecfdf5;
+      --verify-stroke: #059669;
+      --save-fill: #eef2ff;
+      --save-stroke: #4f46e5;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --canvas: #0b1220;
+        --border: #263348;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --edge: #94a3b8;
+        --accent: #a78bfa;
+        --label-bg: #0b1220;
+        --note-fill: #111c2e;
+        --note-accent: #334155;
+        --gather-fill: #1a2638;
+        --gather-stroke: #94a3b8;
+        --draft-fill: #172c4d;
+        --draft-stroke: #60a5fa;
+        --check-fill: #12332c;
+        --check-stroke: #34d399;
+        --review-fill: #3c2618;
+        --review-stroke: #fb923c;
+        --verify-fill: #12332c;
+        --verify-stroke: #34d399;
+        --save-fill: #1d2257;
+        --save-stroke: #818cf8;
+      }
+    }
+
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      fill: var(--text);
+    }
+
+    .canvas {
+      fill: var(--canvas);
+      stroke: var(--border);
+      stroke-width: 1.5;
+    }
+
+    .title {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
+
+    .subtitle {
+      fill: var(--muted);
+      font-size: 13px;
+      font-weight: 500;
+    }
+
+    .node {
+      stroke-width: 1.8;
+    }
+
+    .gather {
+      fill: var(--gather-fill);
+      stroke: var(--gather-stroke);
+    }
+
+    .draft {
+      fill: var(--draft-fill);
+      stroke: var(--draft-stroke);
+    }
+
+    .check {
+      fill: var(--check-fill);
+      stroke: var(--check-stroke);
+    }
+
+    .review {
+      fill: var(--review-fill);
+      stroke: var(--review-stroke);
+    }
+
+    .verify {
+      fill: var(--verify-fill);
+      stroke: var(--verify-stroke);
+    }
+
+    .save {
+      fill: var(--save-fill);
+      stroke: var(--save-stroke);
+    }
+
+    .node-title {
+      font-size: 16px;
+      font-weight: 700;
+      text-anchor: middle;
+    }
+
+    .node-subtitle {
+      fill: var(--muted);
+      font-size: 12px;
+      font-weight: 500;
+      text-anchor: middle;
+    }
+
+    .verify-title {
+      font-size: 16px;
+      font-weight: 700;
+      text-anchor: middle;
+    }
+
+    .edge {
+      fill: none;
+      stroke: var(--edge);
+      stroke-width: 2.2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .edge-return {
+      fill: none;
+      stroke: var(--accent);
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .arrow-head {
+      fill: var(--edge);
+    }
+
+    .arrow-head-accent {
+      fill: var(--accent);
+    }
+
+    .edge-label-bg {
+      fill: var(--label-bg);
+      stroke: var(--border);
+      stroke-width: 1;
+    }
+
+    .edge-label {
+      fill: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      text-anchor: middle;
+      dominant-baseline: middle;
+    }
+
+    .note {
+      fill: var(--note-fill);
+      stroke: var(--border);
+      stroke-width: 1.5;
+    }
+
+    .note-accent {
+      fill: var(--note-accent);
+    }
+
+    .note-title {
+      font-size: 14px;
+      font-weight: 700;
+    }
+
+    .note-line {
+      fill: var(--muted);
+      font-size: 13px;
+      font-weight: 500;
+    }
+
+    .dot {
+      fill: var(--accent);
+    }
+  </style>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="arrow-head" d="M 0 0 L 10 5 L 0 10 z"/>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="arrow-head-accent" d="M 0 0 L 10 5 L 0 10 z"/>
+    </marker>
+    <marker id="arrow-up" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path class="arrow-head" d="M 0 0 L 10 5 L 0 10 z"/>
+    </marker>
+    <filter id="shadow" x="-12%" y="-12%" width="124%" height="132%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect class="canvas" x="12" y="12" width="1176" height="476" rx="22"/>
+
+  <text class="title" x="38" y="44">一章如何落盘</text>
+  <text class="subtitle" x="38" y="68">候选稿先在内存中完成校验与审稿，主编核实后才推进磁盘版本</text>
+
+  <rect class="node gather" x="26" y="144" width="124" height="92" rx="16" filter="url(#shadow)"/>
+  <text class="node-title" x="88" y="182">按需取材</text>
+  <text class="node-subtitle" x="88" y="207">计划 · 现状 · 摘要</text>
+
+  <rect class="node draft" x="210" y="144" width="124" height="92" rx="16" filter="url(#shadow)"/>
+  <text class="node-title" x="272" y="182">执笔候选</text>
+  <text class="node-subtitle" x="272" y="207">本章目标与停点</text>
+
+  <rect class="node check" x="394" y="144" width="124" height="92" rx="16" filter="url(#shadow)"/>
+  <text class="node-title" x="456" y="182">本地校验</text>
+  <text class="node-subtitle" x="456" y="207">章号 · 字数 · 结构</text>
+
+  <rect class="node review" x="578" y="144" width="124" height="92" rx="16" filter="url(#shadow)"/>
+  <text class="node-title" x="640" y="182">独立审稿</text>
+  <text class="node-subtitle" x="640" y="207">对照计划与现状</text>
+
+  <polygon class="node verify" points="826,128 890,190 826,252 762,190" filter="url(#shadow)"/>
+  <text class="verify-title" x="826" y="184">主编核实</text>
+  <text class="node-subtitle" x="826" y="205">确认或退修</text>
+
+  <rect class="node save" x="950" y="144" width="214" height="92" rx="16" filter="url(#shadow)"/>
+  <text class="node-title" x="1057" y="179">原子保存</text>
+  <text class="node-subtitle" x="1057" y="204">推进正文、断点与版本</text>
+  <text class="node-subtitle" x="1057" y="222">按需写入摘要 · 核对哈希</text>
+
+  <path class="edge" d="M 150 190 L 210 190" marker-end="url(#arrow)"/>
+  <path class="edge" d="M 334 190 L 394 190" marker-end="url(#arrow)"/>
+  <path class="edge" d="M 518 190 L 578 190" marker-end="url(#arrow)"/>
+  <path class="edge" d="M 702 190 L 762 190" marker-end="url(#arrow)"/>
+  <path class="edge" d="M 890 190 L 950 190" marker-end="url(#arrow)"/>
+
+  <rect class="node draft" x="416" y="350" width="184" height="88" rx="16" filter="url(#shadow)"/>
+  <text class="node-title" x="508" y="386">定向退修</text>
+  <text class="node-subtitle" x="508" y="411">只改确证的问题</text>
+
+  <path class="edge-return" d="M 826 252 L 826 300 L 560 300 L 560 350" marker-end="url(#arrow-accent)"/>
+  <rect class="edge-label-bg" x="630" y="288" width="76" height="24" rx="12"/>
+  <text class="edge-label" x="668" y="300">确证问题</text>
+
+  <path class="edge-return" d="M 456 350 L 456 236" marker-end="url(#arrow-accent)"/>
+  <rect class="edge-label-bg" x="458" y="282" width="76" height="24" rx="12"/>
+  <text class="edge-label" x="496" y="294">退修一轮</text>
+
+  <rect class="note" x="36" y="350" width="318" height="104" rx="16"/>
+  <rect class="note-accent" x="36" y="366" width="5" height="72" rx="2.5"/>
+  <text class="note-title" x="58" y="378">异常恢复</text>
+  <circle class="dot" cx="61" cy="402" r="3"/>
+  <text class="note-line" x="72" y="407">审稿调用失败：缓存候选再复审</text>
+  <circle class="dot" cx="61" cy="429" r="3"/>
+  <text class="note-line" x="72" y="434">二次退修：暂停，旧稿不可直接 save</text>
+
+  <rect class="note" x="822" y="350" width="336" height="104" rx="16"/>
+  <rect class="note-accent" x="822" y="366" width="5" height="72" rx="2.5"/>
+  <text class="note-title" x="844" y="378">落盘边界</text>
+  <circle class="dot" cx="847" cy="402" r="3"/>
+  <text class="note-line" x="858" y="407">候选稿仅在内存，save 前不改作品</text>
+  <circle class="dot" cx="847" cy="429" r="3"/>
+  <text class="note-line" x="858" y="434">保存时同写正文与接续，摘要按需写入</text>
+</svg>

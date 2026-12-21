@@ -1,0 +1,301 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-labelledby="title desc">
+  <title id="title">系统架构</title>
+  <desc id="desc">作者通过 Pi 主编调度 fiction_chapter，由它按需读取本地作品库并完成取材、执笔、校验和审稿；主编核实后调用 save，由 fiction_chapter 原子写回本地作品库。</desc>
+  <style>
+    svg {
+      --canvas: #f8fafc;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --edge: #64748b;
+      --accent: #7c3aed;
+      --label-bg: #f8fafc;
+      --author-fill: #f3e8ff;
+      --author-stroke: #9333ea;
+      --author-text: #581c87;
+      --editor-fill: #eef2ff;
+      --editor-stroke: #4f46e5;
+      --editor-text: #312e81;
+      --engine-fill: #f8fbff;
+      --engine-stroke: #60a5fa;
+      --engine-text: #1e3a8a;
+      --store-fill: #ffffff;
+      --store-stroke: #94a3b8;
+      --store-text: #0f172a;
+      --slate-fill: #f1f5f9;
+      --slate-stroke: #94a3b8;
+      --blue-fill: #eff6ff;
+      --blue-stroke: #3b82f6;
+      --green-fill: #ecfdf5;
+      --green-stroke: #10b981;
+      --amber-fill: #fff7ed;
+      --amber-stroke: #f97316;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --canvas: #0b1220;
+        --border: #263348;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --edge: #94a3b8;
+        --accent: #a78bfa;
+        --label-bg: #0b1220;
+        --author-fill: #2a1846;
+        --author-stroke: #a855f7;
+        --author-text: #f5e8ff;
+        --editor-fill: #1d2257;
+        --editor-stroke: #818cf8;
+        --editor-text: #eef2ff;
+        --engine-fill: #0f213a;
+        --engine-stroke: #60a5fa;
+        --engine-text: #dbeafe;
+        --store-fill: #111c2e;
+        --store-stroke: #64748b;
+        --store-text: #f1f5f9;
+        --slate-fill: #1a2638;
+        --slate-stroke: #94a3b8;
+        --blue-fill: #172c4d;
+        --blue-stroke: #60a5fa;
+        --green-fill: #12332c;
+        --green-stroke: #34d399;
+        --amber-fill: #3c2618;
+        --amber-stroke: #fb923c;
+      }
+    }
+
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      fill: var(--text);
+    }
+
+    .canvas {
+      fill: var(--canvas);
+      stroke: var(--border);
+      stroke-width: 1.5;
+    }
+
+    .title {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
+
+    .subtitle {
+      fill: var(--muted);
+      font-size: 13px;
+      font-weight: 500;
+    }
+
+    .card {
+      stroke-width: 1.8;
+    }
+
+    .author {
+      fill: var(--author-fill);
+      stroke: var(--author-stroke);
+    }
+
+    .editor {
+      fill: var(--editor-fill);
+      stroke: var(--editor-stroke);
+    }
+
+    .engine {
+      fill: var(--engine-fill);
+      stroke: var(--engine-stroke);
+    }
+
+    .store {
+      fill: var(--store-fill);
+      stroke: var(--store-stroke);
+    }
+
+    .card-title {
+      font-size: 17px;
+      font-weight: 700;
+      text-anchor: middle;
+    }
+
+    .card-subtitle {
+      font-size: 13px;
+      font-weight: 500;
+      text-anchor: middle;
+    }
+
+    .author-text {
+      fill: var(--author-text);
+    }
+
+    .editor-text {
+      fill: var(--editor-text);
+    }
+
+    .engine-title {
+      fill: var(--engine-text);
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .muted {
+      fill: var(--muted);
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .store-line {
+      fill: var(--store-text);
+      font-size: 13px;
+      font-weight: 500;
+      text-anchor: middle;
+    }
+
+    .chip-text {
+      font-size: 13px;
+      font-weight: 700;
+      text-anchor: middle;
+    }
+
+    .chip-slate {
+      fill: var(--slate-fill);
+      stroke: var(--slate-stroke);
+    }
+
+    .chip-blue {
+      fill: var(--blue-fill);
+      stroke: var(--blue-stroke);
+    }
+
+    .chip-green {
+      fill: var(--green-fill);
+      stroke: var(--green-stroke);
+    }
+
+    .chip-amber {
+      fill: var(--amber-fill);
+      stroke: var(--amber-stroke);
+    }
+
+    .chip {
+      stroke-width: 1.4;
+    }
+
+    .edge {
+      fill: none;
+      stroke: var(--edge);
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .edge-accent {
+      fill: none;
+      stroke: var(--accent);
+      stroke-width: 1.8;
+      stroke-dasharray: 7 7;
+      stroke-linecap: round;
+    }
+
+    .arrow-head {
+      fill: var(--edge);
+    }
+
+    .arrow-head-accent {
+      fill: var(--accent);
+    }
+
+    .edge-label-bg {
+      fill: var(--label-bg);
+      stroke: var(--border);
+      stroke-width: 1;
+    }
+
+    .edge-label {
+      fill: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      text-anchor: middle;
+      dominant-baseline: middle;
+    }
+
+    .chevron {
+      fill: var(--muted);
+      font-size: 17px;
+      font-weight: 700;
+      text-anchor: middle;
+    }
+  </style>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="arrow-head" d="M 0 0 L 10 5 L 0 10 z"/>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="arrow-head-accent" d="M 0 0 L 10 5 L 0 10 z"/>
+    </marker>
+    <filter id="shadow" x="-12%" y="-12%" width="124%" height="132%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect class="canvas" x="12" y="12" width="1176" height="336" rx="22"/>
+
+  <text class="title" x="38" y="44">系统架构</text>
+  <text class="subtitle" x="38" y="68">主编掌握范围与落盘权，执笔和审稿使用独立上下文</text>
+
+  <path class="edge" d="M 343 139 L 343 94 L 700 94 L 700 122" marker-end="url(#arrow)"/>
+  <rect class="edge-label-bg" x="455" y="82" width="134" height="24" rx="12"/>
+  <text class="edge-label" x="522" y="94">save + 最新 id</text>
+
+  <rect class="card author" x="44" y="153" width="142" height="94" rx="18" filter="url(#shadow)"/>
+  <text class="card-title author-text" x="115" y="189">作者</text>
+  <text class="card-subtitle author-text" x="115" y="216">续写 · 查询 · 暂停</text>
+
+  <rect class="card editor" x="236" y="139" width="214" height="122" rx="18" filter="url(#shadow)"/>
+  <text class="card-title editor-text" x="343" y="183">Pi 主编</text>
+  <text class="card-subtitle editor-text" x="343" y="211">范围 · 核实 · 调度</text>
+  <text class="muted" x="343" y="237" text-anchor="middle">续写落盘入口</text>
+
+  <rect class="card engine" x="536" y="122" width="328" height="156" rx="20" filter="url(#shadow)"/>
+  <text class="engine-title" x="554" y="150">fiction_chapter</text>
+
+  <rect class="chip chip-slate" x="554" y="164" width="61" height="34" rx="10"/>
+  <text class="chip-text" x="584.5" y="186">取材</text>
+  <text class="chevron" x="621.5" y="187">›</text>
+  <rect class="chip chip-blue" x="628" y="164" width="61" height="34" rx="10"/>
+  <text class="chip-text" x="658.5" y="186">执笔</text>
+  <text class="chevron" x="695.5" y="187">›</text>
+  <rect class="chip chip-green" x="702" y="164" width="61" height="34" rx="10"/>
+  <text class="chip-text" x="732.5" y="186">校验</text>
+  <text class="chevron" x="769.5" y="187">›</text>
+  <rect class="chip chip-amber" x="776" y="164" width="70" height="34" rx="10"/>
+  <text class="chip-text" x="811" y="186">审稿</text>
+
+  <text class="muted" x="700" y="229" text-anchor="middle">只带入当前章所需材料</text>
+  <text class="muted" x="700" y="251" text-anchor="middle">候选稿仅在内存 · 由主编核实后保存</text>
+
+  <rect class="card store" x="990" y="139" width="166" height="122" rx="18" filter="url(#shadow)"/>
+  <text class="card-title" x="1073" y="177">本地作品库</text>
+  <text class="store-line" x="1073" y="204">分章 · 接续</text>
+  <text class="store-line" x="1073" y="225">摘要 · 快照</text>
+  <text class="store-line" x="1073" y="246">Markdown</text>
+
+  <path class="edge" d="M 186 200 L 236 200" marker-end="url(#arrow)"/>
+
+  <path class="edge" d="M 450 177 L 536 177" marker-end="url(#arrow)"/>
+  <rect class="edge-label-bg" x="458" y="154" width="70" height="22" rx="11"/>
+  <text class="edge-label" x="493" y="165">draft / revise</text>
+
+  <path class="edge" d="M 536 223 L 450 223" marker-end="url(#arrow)"/>
+  <rect class="edge-label-bg" x="454" y="232" width="82" height="22" rx="11"/>
+  <text class="edge-label" x="495" y="243">草稿与意见</text>
+
+  <path class="edge" d="M 864 176 L 990 176" marker-end="url(#arrow)"/>
+  <rect class="edge-label-bg" x="869" y="146" width="116" height="22" rx="11"/>
+  <text class="edge-label" x="927" y="157">原子写入 · 快照</text>
+
+  <path class="edge-accent" d="M 990 230 L 864 230" marker-end="url(#arrow-accent)"/>
+  <rect class="edge-label-bg" x="869" y="198" width="116" height="22" rx="11"/>
+  <text class="edge-label" x="927" y="209">只读当前章材料</text>
+</svg>
