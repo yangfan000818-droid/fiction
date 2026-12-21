@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
 import { contentText } from "@earendil-works/pi-ai";
-import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ContextEvent, ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 const skill = fileURLToPath(new URL("../../.agents/skills/write-fiction/", import.meta.url));
@@ -176,6 +176,24 @@ function repeatingThoughts(text: string): boolean {
         if (window.filter(item => item === prefix).length >= 12) return true;
     }
     return false;
+}
+
+function stableStringify(value: unknown): string {
+    if (Array.isArray(value)) return "[" + value.map(stableStringify).join(",") + "]";
+    if (value && typeof value === "object") {
+        const record = value as Record<string, unknown>;
+        return "{" + Object.keys(record).sort().map(key => JSON.stringify(key) + ":" + stableStringify(record[key])).join(",") + "}";
+    }
+    return JSON.stringify(value) ?? "null";
+}
+
+function toolCallSignature(toolName: string, input: unknown): string {
+    return createHash("sha256").update(toolName + "\n" + stableStringify(input ?? null)).digest("hex");
+}
+
+function toolResultSignature(event: ToolResultEvent): string {
+    const output = [contentText(event.content, ""), stableStringify(event.details ?? null), event.isError];
+    return createHash("sha256").update(JSON.stringify(output)).digest("hex");
 }
 
 function hasExplicitScope(text: string): boolean {
@@ -458,6 +476,17 @@ export default function fiction(pi: ExtensionAPI) {
     let readOnlyTurn = false;
     let resumeText = "";
     let blockedAttempts = 0;
+    let lastToolSignature = "";
+    let lastToolOutcome = "";
+    let repeatedToolCalls = 0;
+    let repeatedToolStop = false;
+
+    function resetToolRepeat() {
+        lastToolSignature = "";
+        lastToolOutcome = "";
+        repeatedToolCalls = 0;
+        repeatedToolStop = false;
+    }
 
     function allowsDraftAction(action: string) {
         if (readOnlyTurn) return false;
@@ -524,6 +553,7 @@ export default function fiction(pi: ExtensionAPI) {
         readOnlyTurn = false;
         resumeText = "";
         blockedAttempts = 0;
+        resetToolRepeat();
     }
     pi.on("session_start", reset);
     pi.on("session_tree", reset);
@@ -542,6 +572,7 @@ export default function fiction(pi: ExtensionAPI) {
         // 等用户消息实际进入对话时再切换范围，兼顾写作中插入的暂停和后续指令。
         const text = contentText(message.content, "").trim();
         blockedAttempts = 0;
+        resetToolRepeat();
         // /chapter 会把提示模板原文送入会话，模板中的只读提醒不是作者指令。
         readOnlyTurn = !text.startsWith("按 AGENTS.md 担任主编，顺接一章") && isReadOnlyPrompt(text);
         resumeText = "";
@@ -571,8 +602,30 @@ export default function fiction(pi: ExtensionAPI) {
         ctx.ui.notify("检测到重复推理，已暂停本轮。" + draftStatus(true)?.hint, "warning");
         ctx.abort();
     });
+    pi.on("tool_result", event => {
+        if (event.parentToolCallId) return;
+        const signature = toolCallSignature(event.toolName, event.input);
+        const outcome = toolResultSignature(event);
+        if (signature === lastToolSignature && outcome === lastToolOutcome) {
+            repeatedToolCalls += 1;
+        } else {
+            lastToolSignature = signature;
+            lastToolOutcome = outcome;
+            repeatedToolCalls = 1;
+        }
+    });
     // 同一轮续写只经 save 同步正文和断点。新任务和全篇审读沿用宿主工具，草稿期间放行只读 bash 查证。
     pi.on("tool_call", event => {
+        // 同一调用连续两次结果未变就拦截第三次，不依赖推理内容或草稿状态。
+        if (!event.parentToolCallId && repeatedToolStop) {
+            return { block: true, terminate: true, reason: "重复操作已暂停。请先核对上次工具结果，换一种做法后再继续。" };
+        }
+        if (!event.parentToolCallId && repeatedToolCalls >= 2
+            && toolCallSignature(event.toolName, event.input) === lastToolSignature) {
+            repeatedToolStop = true;
+            return { block: true, terminate: true,
+                reason: "检测到重复工具调用（" + event.toolName + "）且结果未变，已暂停本轮。请先核对上次工具结果，换一种做法后再继续。" };
+        }
         if (reporting()) {
             return blockCall("本次续写已完成，扩展已拦截 " + event.toolName + "，调用未执行。请停止调用工具，直接按保存回执汇报。");
         }
@@ -815,7 +868,7 @@ export default function fiction(pi: ExtensionAPI) {
                     "\n按以下意见修订，遵守大纲的停点和作者指定篇幅：\n" + writerRequest : "";
                 const writerRule = revision
                     ? "\n只返回这一章，保留原标题「" + (originalHeading ?? heading) + "」（除非修订意见明确要求改标题），另起段写正文。"
-                    : "\n只返回这一章，以「" + heading + "」开头，替换章名（大纲已定章名时沿用），另起段写正文。默认约 700 字（通常 600～850 字），作者另有要求从其约定。";
+                    : "\n只返回这一章，以「" + heading + "」开头，替换章名（大纲已定章名时沿用），另起段写正文。每章不少于 1000 字，只设下限、不设上限，作者另有要求从其约定。";
                 update?.(response("执笔中 · 第" + chapter.number + "章"));
                 const written = await delegate(ctx, "writer", brief + rewrite + writerRule, signal);
                 text = written.text;
@@ -844,8 +897,8 @@ export default function fiction(pi: ExtensionAPI) {
             const review = reviewed.text;
             const passed = isReviewPass(review);
             const revisions = revision ? revision.revisions + 1 : 0;
-            const lengthNote = (check.added > 850 || check.added < 600)
-                ? ["篇幅提示：本章实测 " + check.added + " 字，偏离默认 600～850 字常规区间；如无作者指定篇幅或高潮需要，可在退修时顺带收紧，勿仅因小幅偏差反复退修。"]
+            const lengthNote = check.added < 1000
+                ? ["篇幅提示：本章实测 " + check.added + " 字，低于默认下限 1000 字（只设下限、不设上限）；如无作者指定篇幅，可在退修时补足，勿仅因小幅偏差反复退修。"]
                 : [];
             const id = randomUUID().slice(0, 8);
             const reviewText = [
