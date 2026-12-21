@@ -81,6 +81,8 @@ interface Batch {
     id: string;
     name: string;
     stop: number | null;
+    activeChapter?: number;
+    pauseAfterChapter?: boolean;
     saved: number;
     added: number;
     phase: "writing" | "done" | "review";
@@ -142,6 +144,29 @@ function isResumePrompt(text: string): boolean {
         return true;
     }
     return /^(?:继续|接着)(?:写)?[，,\s]*(?:直到|到|写到)?(?:结局|完)[。！!.\s]*$/.test(trimmed);
+}
+
+// 只匹配完整指令，避免把讨论、否定、别的作品或指定后续章号当成本章授权。
+function finishThenPause(text: string): boolean {
+    const command = text.replace(/\s+/g, "")
+        .replace(/^(?:请)?(?:继续|接着)?[，,]?(?:先|等)?(?:把|将)?/, "")
+        .replace(/(?:(?:当前)?这(?:一|个)?章|当前章|本章)节?/, "本章");
+    const stop = /(?:了|之后|以后|后)?[，,。；;]?(?:然后|就|再)?(?:先|暂时)?(?:暂停|停下?|停一停)(?:一下|一会儿?)?(?:吧|了)?[。！!.]*$/;
+    if (!stop.test(command)) return false;
+    const task = command.replace(stop, "");
+    return /^(?:本章)?(?:写完|写好|完成|保存|落盘)(?:本章)?(?:并?保存)?$/.test(task);
+}
+
+// 只检查单次推理的末段。滑动窗口兼容一次返回多行的模型。
+function repeatingThoughts(text: string): boolean {
+    const prefixes = text.slice(-8192).split("\n").map(line => line.trim().slice(0, 20).toLowerCase()).filter(Boolean);
+    if (prefixes.length < 16) return false;
+    for (const [i, prefix] of prefixes.entries()) {
+        if (prefix.length < 20) continue;
+        const window = prefixes.slice(i, i + 16);
+        if (window.filter(item => item === prefix).length >= 12) return true;
+    }
+    return false;
 }
 
 function hasExplicitScope(text: string): boolean {
@@ -341,8 +366,24 @@ function response(text: string, details: Record<string, unknown> = {}) {
     return { content: [{ type: "text" as const, text }], details };
 }
 
-function recordLine(text?: string) {
-    return text?.trim().replace(/\s*[\r\n]+\s*/g, "；");
+// 一行中同一对象的两个分句共用末尾引文。独立键、清除指令和各自带引文的条目保留分隔符。
+function joinStateClauses(line: string) {
+    const [first, second, extra] = line.split(/[；;]/);
+    if (!second || extra !== undefined || first.includes("「")) return line;
+    const subject = first.match(/^[^｜|：:]+[｜|]([^：:]+)[：:]/)?.[1];
+    const continuation = second.trimStart();
+    if (!subject || !/^[^｜|：:「」]+第\s*[0-9零一二两三四五六七八九十百]+\s*章「/.test(continuation)) return line;
+    const sameSubject = subject.split(/[、和与及]/).some(item => item && continuation.startsWith(item));
+    return sameSubject ? first + "，" + continuation : line;
+}
+
+function recordLine(field: "state" | "clues", text?: string) {
+    const lines = text?.trim().split(/\s*[\r\n]+\s*/);
+    if (!lines) return;
+    // 连写的同章引文逐条补齐章号，仍交给 Python 在对应章内逐字核对。
+    return (field === "state" ? lines.map(joinStateClauses) : lines).join("；")
+        .replace(/(第\s*[0-9零一二两三四五六七八九十百]+\s*章)\s*(「[^「」]+」(?:\s*「[^「」]+」)+)/g,
+            (_, label: string, quotes: string) => label + quotes.replace(/」\s*「/g, "」" + label + "「"));
 }
 
 // 与 manuscript.py 的摘要上限一致；待核标记放在末尾，超长时保留标记。
@@ -419,6 +460,56 @@ export default function fiction(pi: ExtensionAPI) {
     let batch: Batch | undefined;
     let readOnlyTurn = false;
     let resumeText = "";
+    let blockedAttempts = 0;
+
+    function allowsDraftAction(action: string) {
+        if (readOnlyTurn) return false;
+        if (!prompt) return true;
+        const requested = prompt.match(/《([^》]+)》/)?.[1];
+        if (requested && requested !== batch?.name) return false;
+        if (action === "save") return /保存|落盘|定稿/.test(prompt);
+        return action === "revise" && /退修|修改|修订|改|重写|调整/.test(prompt);
+    }
+
+    function draftStatus(paused = false) {
+        const chapter = candidate?.chapter ?? draft?.chapter;
+        if (!chapter) return;
+        const id = candidate ? undefined : draft?.id;
+        const status = candidate ? "候选尚待独立审稿" : "草稿已审，id=" + id;
+        let next = "请汇报进度，等待作者说“继续”。";
+        if (paused) {
+            next = "发送“继续”可承接。";
+        } else if (allowsDraftAction("draft")) {
+            next = candidate ? "用 draft 重试审稿。" : "用 draft 取回原稿，核实后用 save 保存，确需修改才用 revise。";
+        } else if (id && allowsDraftAction("save")) {
+            next = "核实后用此 id 调用 save。";
+        } else if (id && allowsDraftAction("revise")) {
+            next = "用此 id 调用 revise。";
+        }
+        return {
+            name: chapter.name, chapter: chapter.number, id, stop: batch?.stop,
+            status: candidate ? "awaiting_review" : "reviewed",
+            hint: "《" + chapter.name + "》第" + chapter.number + "章" + status + "，尚未保存。" + next,
+        };
+    }
+
+    function withProgress(name: string, report: { resume?: { kind: string; number: number } }) {
+        const current = draftStatus();
+        return {
+            ...report,
+            resume_hint: report.resume?.kind === "pending"
+                ? "磁盘下一章是第" + report.resume.number + "章。pending 表示待写，无需清除。" : undefined,
+            session_draft: current?.name === name ? current : undefined,
+        };
+    }
+
+    // 同一份稿件反复撞到流程限制时，结束本轮工具调用，等待新的用户指令。
+    function blocked(reason: string) {
+        const terminate = ++blockedAttempts >= 3;
+        const current = draftStatus(terminate);
+        const message = reason + (terminate ? "重复操作已暂停。" : "") + (current?.hint ?? "");
+        return { ...response(message, { session_draft: current }), isError: true, terminate };
+    }
 
     function reset() {
         draft = undefined;
@@ -427,6 +518,7 @@ export default function fiction(pi: ExtensionAPI) {
         prompt = "";
         readOnlyTurn = false;
         resumeText = "";
+        blockedAttempts = 0;
     }
     pi.on("session_start", reset);
     pi.on("session_tree", reset);
@@ -436,16 +528,35 @@ export default function fiction(pi: ExtensionAPI) {
         if (message.role !== "user") return;
         // 等用户消息实际进入对话时再切换范围，兼顾写作中插入的暂停和后续指令。
         const text = contentText(message.content, "").trim();
-        if (batch && batch.phase !== "done" && batch.phase !== "review" && isResumePrompt(text)) {
+        blockedAttempts = 0;
+        // /chapter 会把提示模板原文送入会话，模板中的只读提醒不是作者指令。
+        readOnlyTurn = !text.startsWith("按 AGENTS.md 担任主编，顺接一章") && isReadOnlyPrompt(text);
+        resumeText = "";
+        if (batch && !readOnlyTurn && finishThenPause(text)) {
             prompt = "";
-            readOnlyTurn = false;
+            if (batch.activeChapter === undefined) {
+                // 保存期间排队的指令可能在保存回执之后才送到。
+                batch.phase = "done";
+            } else {
+                batch.stop = batch.activeChapter;
+                batch.pauseAfterChapter = true;
+            }
+            return;
+        }
+        if (batch?.phase === "writing" && !readOnlyTurn && isResumePrompt(text)) {
+            prompt = "";
             resumeText = text;
             return;
         }
         prompt = text;
-        resumeText = "";
-        // /chapter 会把提示模板原文送入会话，模板中的只读提醒不是作者指令。
-        readOnlyTurn = !text.startsWith("按 AGENTS.md 担任主编，顺接一章") && isReadOnlyPrompt(text);
+    });
+    pi.on("message_update", ({ assistantMessageEvent: event }, ctx) => {
+        if (event.type !== "thinking_delta" || !event.delta.includes("\n") || ctx.signal?.aborted) return;
+        if (readOnlyTurn || batch?.phase !== "writing" || (!draft && !candidate)) return;
+        const block = event.partial.content[event.contentIndex];
+        if (block?.type !== "thinking" || !repeatingThoughts(block.thinking)) return;
+        ctx.ui.notify("检测到重复推理，已暂停本轮。" + draftStatus(true)?.hint, "warning");
+        ctx.abort();
     });
     // 同一轮续写只经 save 同步正文和断点。新任务和全篇审读沿用宿主工具，草稿期间放行只读 bash 查证。
     pi.on("tool_call", event => {
@@ -491,7 +602,8 @@ export default function fiction(pi: ExtensionAPI) {
         promptGuidelines: [
             "续写已有小说时直接调用 fiction_chapter 的 draft，自动选作并提取本章材料。用户明确范围（只写一章/直到第N章/写第1章和第2章等）转成 start/stop/count，批次指示用 batch_request，单章要求用 request；范围与磁盘下一章不符会拒绝越序。",
             "fiction_chapter 每次只处理一章。按保存回执确认本次剩余章数，达到范围后立即汇报。同一章自动退修累计最多 5 轮；五轮后仍有确证问题，带「待核」标记 save 并继续写后续章，最后统一汇报待核项。用户说“继续”“继续写”承接暂停稿；只讨论、查进度或暂停时不得 save/revise。查进度用 progress。",
-            "state 只传变化项（按变化增量更新，支持“清除｜类别”），新事实必须附第N章「逐字原句」；省略 state 保留已有明确事实。clues 沿用或写仍有效的伏笔。",
+            "作者要求本章写完再停时，承接本章，保存后立即汇报。progress 和 check 的 resume.kind=pending 表示磁盘下一章待写。会话草稿见 session_draft，按提示操作。",
+            "state 只传变化项（按变化增量更新，支持“清除｜类别”）。分号和换行用于分隔条目，每条新事实附第N章「逐字原句」，多句逐句标章号。省略 state 保留已有明确事实。clues 沿用或写仍有效的伏笔。",
             "手工改稿后用 check 或 versions.check_work 核对结构、引文、末句、摘要与合订本，再用 sync 或 versions.sync_work 显式同步断点与合订本。",
         ],
         executionMode: "sequential",
@@ -515,13 +627,20 @@ export default function fiction(pi: ExtensionAPI) {
         }),
         async execute(_id, args, signal, update, ctx) {
             signal?.throwIfAborted();
-            const name = args.name ?? (prompt ? undefined : batch?.name);
+            const pending = candidate?.chapter ?? draft?.chapter;
+            const requested = prompt.match(/《([^》]+)》/)?.[1];
+            const name = args.name ?? (prompt ? pending && (requested ?? pending.name) : batch?.name);
             if (args.action === "progress") {
                 const works = manuscript("list_works", {});
+                for (const work of Object.keys(works)) works[work] = withProgress(work, works[work]);
                 return response(JSON.stringify(works));
             }
             if (args.action === "read") {
                 if (!name || !args.chapter) throw new Error("请指定作品名和已写章号。");
+                if (pending?.name === name && args.chapter === pending.number
+                    && manuscript("work_version", { name }) === pending.version) {
+                    return blocked("read 只能补读已保存章节。");
+                }
                 const page = manuscript("read_chapter", { name, chapter: args.chapter, offset: args.offset });
                 const label = "《" + name + "》第" + args.chapter + "章 · " + page.path;
                 const next = page.next === null ? "" : "\n本章有后文，续读传 offset=" + page.next + "。";
@@ -533,31 +652,27 @@ export default function fiction(pi: ExtensionAPI) {
             }
             if (args.action === "check") {
                 if (!name) throw new Error("请指定作品名。");
-                return response(JSON.stringify(manuscript("check_work", { name })), { name });
+                return response(JSON.stringify(withProgress(name, manuscript("check_work", { name }))), { name });
             }
             if (readOnlyTurn) {
-                throw new Error("本轮只讨论、查询或暂停，草稿仍保留在当前会话。查进度用 progress。");
+                return blocked("本轮只讨论、查询或暂停。查进度用 progress。");
             }
             if (args.action === "sync") {
-                if (draft || candidate) throw new Error("尚有待审稿，请先核对草稿与磁盘版本。");
+                if (pending) return blocked("sync 只同步手工改稿，无法处理会话草稿。");
                 if (!name || !args.expected_version) throw new Error("请传作品名和 check 返回的 version。");
                 const report = manuscript("sync_work", { name, expected_version: args.expected_version });
                 return response(JSON.stringify(report), { name });
             }
-            if (prompt && (draft || candidate)) {
-                const requested = prompt.match(/《([^》]+)》/)?.[1];
-                const explicit = args.action === "save" ? /保存|落盘|定稿/ : /退修|修改|修订|改|重写|调整/;
-                if (args.action === "draft" || !explicit.test(prompt) || (requested && requested !== batch?.name)) {
-                    throw new Error("当前有待审稿。请核对作品和进度，作者说“继续”可承接。");
-                }
+            if (pending && !allowsDraftAction(args.action)) {
+                return blocked("本轮指令未授权对当前草稿执行 " + args.action + "。");
             }
-            const current = prompt && !draft && !candidate ? undefined : batch;
+            const current = prompt && !pending ? undefined : batch;
             const previous = draft;
             if (args.action === "save" && candidate) {
-                throw new Error("待审候选尚未完成复核，请再次 draft 只重新审稿。复核成功前不能保存。");
+                return blocked("保存前须完成复核。");
             }
             if (args.action !== "draft" && (!previous || previous.id !== args.id)) {
-                throw new Error("草稿编号失效，请核对本会话最新草稿和磁盘进度。");
+                return blocked("草稿编号失效，请核对本会话最新草稿和磁盘进度。");
             }
             if (current && (current.phase === "done" || current.phase === "review")) {
                 return response("本次续写已完成。请停止派稿，按上次保存回执处理。" +
@@ -567,7 +682,6 @@ export default function fiction(pi: ExtensionAPI) {
                 throw new Error("本次续写已选定《" + current.name + "》，请核对作品。");
             }
             const resumeScope = current && hasExplicitScope(resumeText);
-            const pending = candidate?.chapter ?? previous?.chapter;
             if (pending && (args.action !== "save" || resumeScope)) {
                 if (manuscript("work_version", { name: pending.name }) !== pending.version) {
                     draft = undefined;
@@ -589,13 +703,18 @@ export default function fiction(pi: ExtensionAPI) {
                     stop: current && !resumeScope ? current.stop ?? undefined : args.stop,
                     count: current && !resumeScope ? undefined : args.count,
                 }) as Chapter;
-                if (current && resumeScope) current.stop = chapter.stop;
+                if (current && resumeScope) {
+                    current.stop = chapter.stop;
+                    current.pauseAfterChapter = false;
+                }
             }
             // 批次要求与本章 request 分开，退修、审稿重试和版本冲突沿用同一批次。
             const instruction = args.batch_request?.trim() ?? prompt.split(/[，,。；;\n]/)
                 .filter(line => /全程|每章|各章|所有章节|整部|全书|本批/.test(line)).join("；");
+            const pauseAfterChapter = !current && finishThenPause(prompt);
             batch = current ?? {
-                id: randomUUID(), name: chapter.name, stop: chapter.stop, saved: 0, added: 0,
+                id: randomUUID(), name: chapter.name, stop: pauseAfterChapter ? chapter.number : chapter.stop,
+                pauseAfterChapter, saved: 0, added: 0,
                 phase: "writing", revisions: 0, pending: [], instruction,
             };
             prompt = "";
@@ -604,13 +723,15 @@ export default function fiction(pi: ExtensionAPI) {
                 batch.phase = "done";
                 return response("已到本次指定的第" + batch.stop + "章。请停止派稿，核对进度并汇报。");
             }
+            batch.activeChapter = chapter.number;
+            blockedAttempts = 0;
             if (args.action === "save" && previous) {
                 const unresolved = previous.unresolved?.trim();
                 let receipt;
                 try {
                     receipt = manuscript("append_chapter", {
                         name: chapter.name, expected_version: chapter.version,
-                        chapter: previous.text, state: recordLine(args.state), clues: recordLine(args.clues),
+                        chapter: previous.text, state: recordLine("state", args.state), clues: recordLine("clues", args.clues),
                         state_mode: args.state_mode, clues_mode: args.clues_mode,
                         summary: summaryWithPending(args.summary, unresolved),
                     });
@@ -619,10 +740,14 @@ export default function fiction(pi: ExtensionAPI) {
                         draft = undefined;
                         candidate = undefined;
                     }
+                    if (error instanceof Error && /引文|新事实|重复条目/.test(error.message)) {
+                        throw new Error(error.message + "\n每条事实单独标注章号和逐字引文，同一条内用逗号，分号和换行只隔开不同条目。请修正参数后用原 id=" + previous.id + " 重试 save。");
+                    }
                     throw error;
                 }
                 draft = undefined;
                 candidate = undefined;
+                batch.activeChapter = undefined;
                 batch.phase = "writing";
                 batch.revisions = 0;
                 batch.saved++;
@@ -635,7 +760,10 @@ export default function fiction(pi: ExtensionAPI) {
                     (unresolved ? "本章带「待核」标记保存。" : "");
                 const pendingText = batch.pending.length ? "本次待核：" + batch.pending.join("；") + "。" : "";
                 let next = "请按作者指定范围判断是否继续。";
-                if (receipt.next === null) {
+                if (batch.pauseAfterChapter) {
+                    batch.phase = "done";
+                    next = "按作者要求，已在第" + receipt.chapter + "章保存后暂停。立即汇报进度和待核项。" + pendingText;
+                } else if (receipt.next === null) {
                     batch.phase = "review";
                     next = "已至大纲末章，停止派稿，按写作规则审读。" + pendingText;
                 } else if (receipt.chapter === batch.stop) {
