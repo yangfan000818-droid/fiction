@@ -3,7 +3,7 @@ description: 按本作大纲续写并保存下一章
 argument-hint: "[作品名与本章要求]"
 ---
 
-按 AGENTS.md 担任主编，顺接一章。直接调用 fiction_chapter 的 draft，传 count=1 和本章要求 request。核实独立审稿意见，确需退修才用 revise（本章自动退修累计最多五轮），五轮后仍有问题按待核保存。用最新 id 调用 save，按需附 state/clues/summary。工具不可用或接续异常时按写作规则核对。
+按 AGENTS.md 担任主编，顺接一章。直接调用 fiction_chapter 的 draft，传 count=1 和本章要求 request。逐条核实独立审稿意见，仍有确证问题就用最新 id 调用 revise，每轮复核，直至修好，轮次不限。验收后用最新 id 调用 save，按需附 state/clues/summary。若本轮审稿意见经核实均为误报，保存时在 review_resolution 中逐条写明原文依据。工具不可用或接续异常时按写作规则核对。
 
 ${@:-继续写当前作品。}
 

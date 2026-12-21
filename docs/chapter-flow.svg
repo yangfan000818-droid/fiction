@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-labelledby="title desc">
   <title id="title">单章写作与落盘流程</title>
-  <desc id="desc">章节依次经过按需取材、执笔候选、本地校验、独立审稿、主编核实和原子保存；确证问题会进入定向退修并回到本地校验（同一章最多五轮）。审稿调用失败或截断会缓存候选，五轮后仍未通过则带待核标记保存并继续。</desc>
+  <desc id="desc">章节依次经过按需取材、执笔候选、本地校验、独立审稿和主编核实。确证问题进入定向退修，每轮重新校验和审稿，直至修好并由主编验收后原子保存。审稿调用失败或截断时缓存候选供重试。</desc>
   <style>
     svg {
       --canvas: #f8fafc;
@@ -254,15 +254,15 @@
 
   <path class="edge-return" d="M 456 350 L 456 236" marker-end="url(#arrow-accent)"/>
   <rect class="edge-label-bg" x="458" y="282" width="76" height="24" rx="12"/>
-  <text class="edge-label" x="496" y="294">退修一轮</text>
+  <text class="edge-label" x="496" y="294">逐轮复核</text>
 
   <rect class="note" x="36" y="350" width="318" height="104" rx="16"/>
   <rect class="note-accent" x="36" y="366" width="5" height="72" rx="2.5"/>
-  <text class="note-title" x="58" y="378">异常恢复</text>
+  <text class="note-title" x="58" y="378">审稿与退修</text>
   <circle class="dot" cx="61" cy="402" r="3"/>
-  <text class="note-line" x="72" y="407">审稿调用失败：缓存候选再复审</text>
+  <text class="note-line" x="72" y="407">审稿失败时缓存候选，重试复审</text>
   <circle class="dot" cx="61" cy="429" r="3"/>
-  <text class="note-line" x="72" y="434">五轮退修后：带待核 save 并继续</text>
+  <text class="note-line" x="72" y="434">确证问题持续退修，修好后保存</text>
 
   <rect class="note" x="822" y="350" width="336" height="104" rx="16"/>
   <rect class="note-accent" x="822" y="366" width="5" height="72" rx="2.5"/>

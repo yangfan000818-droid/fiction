@@ -19,7 +19,6 @@ const subagentIdleTimeoutMs =
     parsePositiveMs(process.env.FICTION_SUBAGENT_TIMEOUT_MS) ??
     180_000;
 const readOnlyBins = new Set(["ls", "grep", "rg", "wc", "head", "tail", "cat", "find", "cd", "echo", "pwd"]);
-const maxRevisionRounds = 5;
 
 interface SubagentMeta {
     role: Role;
@@ -74,7 +73,8 @@ interface Draft {
     text: string;
     length: number;
     reviewText: string;
-    unresolved?: string;
+    reviewPassed: boolean;
+    revisions: number;
 }
 
 interface Batch {
@@ -86,8 +86,6 @@ interface Batch {
     saved: number;
     added: number;
     phase: "writing" | "done" | "review";
-    revisions: number;
-    pending: string[];
     instruction: string;
 }
 
@@ -397,18 +395,6 @@ function recordLine(field: "state" | "clues", text?: string) {
             (_, label: string, quotes: string) => label + quotes.replace(/」\s*「/g, "」" + label + "「"));
 }
 
-// 与 manuscript.py 的摘要上限一致；待核标记放在末尾，超长时保留标记。
-const summaryLimit = 500;
-function summaryWithPending(summary: string | undefined, unresolved: string | undefined): string | undefined {
-    const base = summary?.trim() ?? "";
-    const note = unresolved?.trim();
-    if (!note) return base || undefined;
-    const marker = "【待核】" + (note.length > 200 ? note.slice(0, 200) + "…" : note);
-    if (marker.length >= summaryLimit || !base) return marker.slice(0, summaryLimit);
-    const room = summaryLimit - marker.length - 1;
-    return room > 0 ? base.slice(0, room).trimEnd() + " " + marker : marker;
-}
-
 function isReadOnlyBash(command: unknown): boolean {
     if (typeof command !== "string") return false;
     const stripped = command.replace(/(?:^|\s)2>(?:&1|\/dev\/null)(?=\s|$)/g, " ").trim();
@@ -491,9 +477,9 @@ export default function fiction(pi: ExtensionAPI) {
         if (paused) {
             next = "发送“继续”可承接。";
         } else if (allowsDraftAction("draft")) {
-            next = candidate ? "用 draft 重试审稿。" : "用 draft 取回原稿，核实后用 save 保存，确需修改才用 revise。";
+            next = candidate ? "用 draft 重试审稿。" : "用 draft 取回最新稿，仍有确证问题就用 revise 退修，全部解决后再用 save。";
         } else if (id && allowsDraftAction("save")) {
-            next = "核实后用此 id 调用 save。";
+            next = "核实确证问题已全部解决后用此 id 调用 save。";
         } else if (id && allowsDraftAction("revise")) {
             next = "用此 id 调用 revise。";
         }
@@ -626,7 +612,8 @@ export default function fiction(pi: ExtensionAPI) {
         description: "分章续写。draft 按用户范围和磁盘下一章取本章材料、执笔、计数、独立审稿；审稿失败重试只复审缓存候选。read 按章补读。主编核实后用 save 保存，确需修改用 revise 退修。check 只读核对，sync 在手工改稿后同步断点与合订本。",
         promptGuidelines: [
             "续写已有小说时直接调用 fiction_chapter 的 draft，自动选作并提取本章材料。用户明确范围（只写一章/直到第N章/写第1章和第2章等）转成 start/stop/count，批次指示用 batch_request，单章要求用 request；范围与磁盘下一章不符会拒绝越序。",
-            "fiction_chapter 每次只处理一章。按保存回执确认本次剩余章数，达到范围后立即汇报。同一章自动退修累计最多 5 轮；五轮后仍有确证问题，带「待核」标记 save 并继续写后续章，最后统一汇报待核项。用户说“继续”“继续写”承接暂停稿；只讨论、查进度或暂停时不得 save/revise。查进度用 progress。",
+            "fiction_chapter 每次只处理一章。逐条核实审稿意见，仍有确证问题就继续 revise，每轮复核，直至修好再 save。退修不限轮次。同一问题反复出现时核对原文，换用更具体的修法。仅当全部审稿疑点均为误报时，可在 save 的 review_resolution 中逐条写明排除依据。",
+            "按保存回执确认本次剩余章数，达到范围后立即汇报。用户说“继续”“继续写”承接暂停稿；只讨论、查进度或暂停时不得 save/revise。查进度用 progress。",
             "作者要求本章写完再停时，承接本章，保存后立即汇报。progress 和 check 的 resume.kind=pending 表示磁盘下一章待写。会话草稿见 session_draft，按提示操作。",
             "state 只传变化项（按变化增量更新，支持“清除｜类别”）。分号和换行用于分隔条目，每条新事实附第N章「逐字原句」，多句逐句标章号。省略 state 保留已有明确事实。clues 沿用或写仍有效的伏笔。",
             "手工改稿后用 check 或 versions.check_work 核对结构、引文、末句、摘要与合订本，再用 sync 或 versions.sync_work 显式同步断点与合订本。",
@@ -643,6 +630,7 @@ export default function fiction(pi: ExtensionAPI) {
             stop: Type.Optional(Type.Integer({ minimum: 1, description: "draft 时可指定截止章（含）；默认依用户范围或只写一章，不得超过计划章数。" })),
             count: Type.Optional(Type.Integer({ minimum: 1, description: "draft 时可指定本次章数，与 start/stop 一致。" })),
             id: Type.Optional(Type.String({ description: "revise 和 save 必填最新草稿编号。" })),
+            review_resolution: Type.Optional(Type.String({ description: "仅用于 save 时说明本稿审稿意见均属误报的原文依据。仍有确证问题须继续 revise。" })),
             state: Type.Optional(Type.String({ description: "保存时填变化的事实，可多项以分号分隔：人物｜张三：在书房（第2章「原句」）；省略则保留已有明确事实；清除用“清除｜人物｜张三”或“清除｜物件”。新事实须附第N章「逐字原句」。" })),
             state_mode: Type.Optional(Type.Enum(["merge", "replace"], { type: "string", description: "state 默认 merge 增量更新；replace 或 state 以“替换｜”开头时整体替换。" })),
             clues: Type.Optional(Type.String({ description: "伏笔变化时填一行，分号分隔，省略字段名前缀。「」仅引用已写正文并注明章号；清除用“清除｜关键词”或 clues_mode=clear。" })),
@@ -699,9 +687,11 @@ export default function fiction(pi: ExtensionAPI) {
             if (args.action !== "draft" && (!previous || previous.id !== args.id)) {
                 return blocked("草稿编号失效，请核对本会话最新草稿和磁盘进度。");
             }
+            if (args.action === "save" && previous && !previous.reviewPassed && !args.review_resolution?.trim()) {
+                return blocked("本稿审稿意见尚待核实。请用最新 id 继续 revise，直至修好。若逐条核实均为误报，保存时用 review_resolution 说明原文依据。");
+            }
             if (current && (current.phase === "done" || current.phase === "review")) {
-                return response("本次续写已完成。请停止派稿，按上次保存回执处理。" +
-                    (current.pending.length ? "本次待核：" + current.pending.join("；") + "。" : ""));
+                return response("本次续写已完成。请停止派稿，按上次保存回执处理。");
             }
             if (current && args.name && args.name !== current.name) {
                 throw new Error("本次续写已选定《" + current.name + "》，请核对作品。");
@@ -740,7 +730,7 @@ export default function fiction(pi: ExtensionAPI) {
             batch = current ?? {
                 id: randomUUID(), name: chapter.name, stop: pauseAfterChapter ? chapter.number : chapter.stop,
                 pauseAfterChapter, saved: 0, added: 0,
-                phase: "writing", revisions: 0, pending: [], instruction,
+                phase: "writing", instruction,
             };
             prompt = "";
             resumeText = "";
@@ -751,14 +741,13 @@ export default function fiction(pi: ExtensionAPI) {
             batch.activeChapter = chapter.number;
             blockedAttempts = 0;
             if (args.action === "save" && previous) {
-                const unresolved = previous.unresolved?.trim();
                 let receipt;
                 try {
                     receipt = manuscript("append_chapter", {
                         name: chapter.name, expected_version: chapter.version,
                         chapter: previous.text, state: recordLine("state", args.state), clues: recordLine("clues", args.clues),
                         state_mode: args.state_mode, clues_mode: args.clues_mode,
-                        summary: summaryWithPending(args.summary, unresolved),
+                        summary: args.summary?.trim() || undefined,
                     });
                 } catch (error) {
                     if (error instanceof Error && error.message.includes("正文或大纲已变化")) {
@@ -774,35 +763,27 @@ export default function fiction(pi: ExtensionAPI) {
                 candidate = undefined;
                 batch.activeChapter = undefined;
                 batch.phase = "writing";
-                batch.revisions = 0;
                 batch.saved++;
                 batch.added += receipt.added;
-                if (unresolved) {
-                    receipt.warnings = ["第" + chapter.number + "章带「待核」保存：" + unresolved, ...(receipt.warnings ?? [])];
-                    batch.pending.push("第" + chapter.number + "章：" + unresolved);
-                }
-                const progress = "本章已保存，本次共保存 " + batch.saved + " 章，新增 " + batch.added + " 字。" +
-                    (unresolved ? "本章带「待核」标记保存。" : "");
-                const pendingText = batch.pending.length ? "本次待核：" + batch.pending.join("；") + "。" : "";
+                const progress = "本章已保存，本次共保存 " + batch.saved + " 章，新增 " + batch.added + " 字。";
                 let next = "请按作者指定范围判断是否继续。";
                 if (batch.pauseAfterChapter) {
                     batch.phase = "done";
-                    next = "按作者要求，已在第" + receipt.chapter + "章保存后暂停。立即汇报进度和待核项。" + pendingText;
+                    next = "按作者要求，已在第" + receipt.chapter + "章保存后暂停。立即汇报进度和待核项。";
                 } else if (receipt.next === null) {
                     batch.phase = "review";
-                    next = "已至大纲末章，停止派稿，按写作规则审读。" + pendingText;
+                    next = "已至大纲末章，停止派稿，按写作规则审读。";
                 } else if (receipt.chapter === batch.stop) {
                     batch.phase = "done";
-                    next = "本次续写已完成，停止派稿，立即按回执汇报。遗留问题列为待核。" + pendingText;
+                    next = "本次续写已完成，停止派稿，立即按回执汇报。";
                 } else if (batch.stop !== null) {
-                    next = "本次还剩 " + (batch.stop - receipt.chapter) + " 章，继续 draft。" +
-                        (batch.pending.length ? "待核项最后统一汇报。" : "");
+                    next = "本次还剩 " + (batch.stop - receipt.chapter) + " 章，继续 draft。";
                 }
                 // 完整末句保存在接续记录中，长句只在回执中显示末尾。
                 if (receipt.last.length > 80) receipt.last = "…" + receipt.last.slice(-80);
                 return response(progress + next + "\n" + JSON.stringify(receipt), {
                     name: chapter.name, savedGroup: previous.group, batchId: batch.id,
-                    keep: Boolean(receipt.warnings.length || receipt.backup),
+                    keep: Boolean(receipt.warnings.length || receipt.backup || !previous.reviewPassed),
                 });
             }
 
@@ -817,18 +798,6 @@ export default function fiction(pi: ExtensionAPI) {
             const chapterRequest = revision?.request ?? cached?.request ?? args.request?.trim() ?? "";
             const writerRequest = cached?.request ?? (revision ? args.request?.trim() || "" : chapterRequest);
             if (revision && !writerRequest) throw new Error("请指出需修订的原句和修法。");
-            if (revision && batch.revisions >= maxRevisionRounds) {
-                const unresolved = revision.unresolved?.trim() || writerRequest;
-                draft = { ...revision, unresolved };
-                return response(
-                    "本章已自动退修 " + batch.revisions + " 轮，仍有待核问题：" + unresolved +
-                    "\n不再继续退修。请用 save 和最新 id=" + revision.id + " 保存本章，摘要与回执会标记「待核」，随后按范围继续。",
-                    {
-                        id: revision.id, name: chapter.name, draftGroup: revision.group, stop: batch.stop,
-                        keep: true, summary: "第" + chapter.number + "章达到自动退修上限，待核保存。",
-                    },
-                );
-            }
             const heading = "## 第" + chapter.number + "章 章名";
             const originalHeading = revision?.text.match(/^## [^\r\n]+/)?.[0];
             const brief = chapter.material + (batch.instruction ? "\n作者全程要求：" + batch.instruction : "") +
@@ -874,8 +843,7 @@ export default function fiction(pi: ExtensionAPI) {
             candidate = undefined;
             const review = reviewed.text;
             const passed = isReviewPass(review);
-            if (revision) batch.revisions++;
-            const exhausted = Boolean(revision) && batch.revisions >= maxRevisionRounds && !passed;
+            const revisions = revision ? revision.revisions + 1 : 0;
             const lengthNote = (check.added > 850 || check.added < 600)
                 ? ["篇幅提示：本章实测 " + check.added + " 字，偏离默认 600～850 字常规区间；如无作者指定篇幅或高潮需要，可在退修时顺带收紧，勿仅因小幅偏差反复退修。"]
                 : [];
@@ -886,19 +854,15 @@ export default function fiction(pi: ExtensionAPI) {
                 ...(chapter.plan ? ["本章计划", chapter.plan] : []),
                 ...(chapter.following ? ["留给下一章", chapter.following] : []),
                 text, ...check.warnings, ...lengthNote, "独立审稿意见", review,
-                "先核实计划中的数量、位置、交接和停点，符合要求才用 save 和本次 id 保存。" + (
-                    exhausted
-                        ? "本章已自动退修 " + batch.revisions + " 轮，剩余问题将随 save 以「待核」标记写入摘要；请核对后用 save 保存本章并继续。"
-                        : revision
-                        ? (batch.revisions >= maxRevisionRounds
-                            ? "已自动退修 " + batch.revisions + " 轮（达上限）；请核对后用 save 保存。"
-                            : "已自动退修 " + batch.revisions + " 轮（最多 " + maxRevisionRounds + " 轮）；仍有确证问题可继续 revise。")
-                        : "退修时以本章计划和作者要求为准，合并确证的问题一次 revise，同一章自动退修最多 " + maxRevisionRounds + " 轮。"),
+                ...(revision ? ["本章已退修 " + revisions + " 轮。"] : []),
+                "核实数量、位置、交接和停点。仍有确证问题就合并修法，用本次 id 继续 revise，直至修好。",
+                passed ? "主编核实通过后用本次 id 调用 save。"
+                    : "仅当逐条核实审稿意见均为误报时，才可用本次 id 调用 save，并在 review_resolution 中写明原文依据。",
             ].join("\n");
             draft = {
                 id, group: revision?.group ?? randomUUID(), chapter, request: chapterRequest,
                 text, length: check.added, reviewText,
-                unresolved: exhausted ? review.trim() : undefined,
+                reviewPassed: passed, revisions,
             };
             return response(reviewText, {
                 id,
