@@ -42,26 +42,64 @@ def chapter_filename(number, chapter):
     return f"{number:03d}-{caption}.md" if caption else f"{number:03d}.md"
 
 
+_SCOPE_ACTION = r"(?:写|续|顺接|往后|再来)"
+
+
+def chapter_scope(request, first=1):
+    """只从写作指令提取范围，剧情中的章号和结局不改变截止章。"""
+    scope = {"start": None, "stop": None, "explicit": False, "chapters": None}
+    text = re.sub(r"《[^》\n]*》|\s+", "", request or "").replace("两", "二")
+    if re.match(r"^/chapter(?:\s|$)", (request or "").strip()) or text.startswith("按AGENTS.md担任主编，顺接一章"):
+        return dict(scope, stop=first, explicit=True)
+    text = re.sub(r"(?:不要|不用|不必|无需|不需要|不能|别|勿|不)(?:再)?(?:继续)?(?:写|续)[^，,。；;！!]*", "", text)
+    number = rf"({_NUMERAL})"
+
+    def parse(token):
+        value = _chapter_number(f"第{token}章")
+        if not value:
+            raise ValueError("请使用正整数章号。")
+        return value
+
+    span = re.search(rf"(?:{_SCOPE_ACTION}|从|^)第?{number}章?(?:到|至|写到|写至|[-~～—])第?{number}章", text)
+    if span:
+        return dict(scope, start=parse(span[1]), stop=parse(span[2]), explicit=True)
+    listed = re.search(rf"{_SCOPE_ACTION}(第{_NUMERAL}章?(?:[、和及与,，]第?{_NUMERAL}章?)*)(?<=章)", text)
+    if listed:
+        chapters = [parse(token) for token in re.findall(_NUMERAL, listed[1])]
+        return dict(scope, start=chapters[0], stop=chapters[-1], chapters=chapters, explicit=True)
+    count = re.search(rf"{_SCOPE_ACTION}(?:接下来的?|后面?|下)?{number}章", text)
+    if count:
+        return dict(scope, stop=first + parse(count[1]) - 1, explicit=True)
+    target = re.search(rf"(?:写完|写到|写至|(?:^|继续|接着|写)[，,]*(?:直到|直至|到|至))第?{number}章", text)
+    if target:
+        return dict(scope, stop=parse(target[1]), explicit=True)
+    done_target = re.search(rf"(?:把|将)?({_CHAPTER_LABEL})(?:给)?写完", text)
+    if done_target:
+        value = _chapter_number(done_target[1])
+        if not value:
+            raise ValueError("请使用正整数章号。")
+        return dict(scope, stop=value, explicit=True)
+    whole = (
+        r"(?:整本(?:书|小说)?|整部(?:书|小说)?|整篇(?:文章|小说|故事)?|"
+        r"全书|全篇|全文|这本书?|这篇(?:文章|小说|故事)?|故事|小说|"
+        r"全部(?:章节?)?|所有章节?|剩(?:下|余)的?)"
+    )
+    if re.search(
+        rf"写到结局|写至结局|直到结局|写到底|写到(?:最后|终章)|"
+        rf"(?:把|将){whole}(?:都)?写完|写完{whole}|(?:全部|全都|都)写完|"
+        rf"写(?:全篇|全文|整篇|剩余|剩下)|(?:剩余|剩下).*写|"
+        r"^(?:继续|接着|帮我|请)?写完(?:吧|了)?[。.!！]*$",
+        text,
+    ):
+        return dict(scope, explicit=True)
+    if re.search(r"下一章|下章|继续写|接着写|续写|只要一章", text) or re.fullmatch(r"继续[。！!.]*", text):
+        return dict(scope, stop=first, explicit=True)
+    return scope
+
+
 def chapter_limit(request, first):
     """把作者本次明确指定的续写范围换算成末章。其他表述交给主编判断。"""
-    if re.match(r"^\s*/chapter(?:\s|$)", request):
-        return first
-    text = re.sub(r"《[^》\n]*》|\s+", "", request).replace("两", "二")
-    action = r"(?:写|续|顺接|往后|再来)"
-    digits = _NUMERAL
-    # “写到第六章”“写第3-6章”给的是末章，“再写两章”给的是数量。
-    target = re.search(rf"{action}(?:(?:第?{digits}章?)?(?:到|至|[-~～—])第?|完?第)({digits})章", text)
-    if target:
-        return _chapter_number("第" + target[1] + "章")
-    count = re.search(rf"{action}(?:接下来的?|后面?|下)?({digits})章", text)
-    if count:
-        number = _chapter_number("第" + count[1] + "章")
-        return first + number - 1 if number is not None else None
-    if re.search(r"写到|写至|写完|全篇|全文|整篇|剩余|剩下", text):
-        return None
-    if re.search(r"下一章|下章|继续写|接着写|续写", text) or re.fullmatch(r"继续[。！!.]*", text):
-        return first
-    return None
+    return chapter_scope(request, first)["stop"]
 
 
 def _markdown(text, issues, warnings):
@@ -131,16 +169,17 @@ def _chapters(markdown, expected, issues):
     return chapters
 
 
-def check_chapter_file(number, text):
+def check_chapter_file(number, text, source=None):
     """一个分章文件只容纳一个可见章节，文件序号与正文章号须一致。"""
+    suffix = f"（{source}）" if source else ""
     issues = []
     visible = _markdown(text, issues, []).strip()
     sections = _chapters(visible, None, issues)
     if issues or not visible.startswith("## ") or len(sections) != 1:
-        raise ValueError(f"请核对序号 {number:03d} 的分章文件及标题。")
+        raise ValueError(f"请核对序号 {number:03d} 的分章文件及标题{suffix}。")
     title = sections[0][0] or ""
     if not _EXTRA.match(title) and _chapter_number(title) != number:
-        raise ValueError(f"文件序号 {number:03d} 与标题「{title}」不符。")
+        raise ValueError(f"文件序号 {number:03d} 与标题「{title}」不符{suffix}。")
 
 
 def _plain_text(body):
@@ -377,16 +416,57 @@ def _inspect_story(text, expected, language, draft, *, minimum=1, maximum=None, 
     }, passages
 
 
-def _planned_chapters(outline):
+def _plan_report(outline, expected=None):
+    """按与取材相同的章号规则核对计划，单篇可以只写总章数。"""
+    issues = []
     counts = set()
-    for value in re.findall(
-        r"(?m)^[ \t*-]*(?:计划(?:章数)?|全篇|全书)[ \t：:]*"
-        rf"(单篇|不分章|{_NUMERAL}[ \t]*章)", outline
-    ):
-        count = 1 if value in ("单篇", "不分章") else _chapter_number("第" + value)
+    entries = set()
+    visible = _markdown(split_record(outline)[0], [], [])
+    for raw in visible.splitlines():
+        line = _plain_text(raw)
+        count = re.match(r"^[ \t*-]*(计划(?:章数)?|全篇|全书)[ \t：:]*(.*)$", line)
         if count:
-            counts.add(count)
-    return counts.pop() if len(counts) == 1 else None
+            match = re.match(rf"(单篇|不分章|{_NUMERAL})(?:[ \t]*章)?(?:$|[ \t（(，,；;。])", count[2])
+            if match:
+                value = match[1]
+                number = 1 if value in ("单篇", "不分章") else _chapter_number(f"第{value}章")
+                if number:
+                    counts.add(number)
+                    continue
+            if count[1] == "计划章数":
+                issues.append(f"计划章数无法识别或为空：「{line.strip()[:40]}」。")
+            continue
+        title = line.lstrip(" \t#*-")
+        label = re.match(_CHAPTER_LABEL, title, re.I)
+        if not label:
+            continue
+        number = _chapter_number(title)
+        if not number:
+            issues.append(f"分章计划章号无效：{label[0]}。")
+            continue
+        if not title[label.end():].strip(" \t：:、.。—-"):
+            issues.append(f"第{number}章的计划为空，请补充行动和停点。")
+        if number in entries:
+            issues.append(f"分章计划重号：第{number}章重复。")
+        entries.add(number)
+    if len(counts) > 1:
+        issues.append("计划章数不一致：" + "、".join(map(str, sorted(counts))) + " 章。")
+    elif counts:
+        planned = counts.pop()
+        if expected is not None and planned != expected:
+            issues.append(f"计划章数 {planned} 与核对使用的章数 {expected} 不一致。")
+        else:
+            expected = planned
+    if expected is None:
+        return None, issues
+    if expected > 1 and not entries:
+        issues.append(f"空计划：大纲缺少 {expected} 章的逐章计划。")
+    elif entries:
+        required = set(range(1, expected + 1))
+        for label, numbers in (("越界", entries - required), ("缺号", required - entries)):
+            if numbers:
+                issues.append(f"分章计划{label}：" + "、".join(f"第{n}章" for n in sorted(numbers)) + "。")
+    return expected, issues
 
 
 def _section_key(label, expected):
@@ -446,13 +526,113 @@ def _quote_warnings(line, passages, expected):
             yield f"接续引文未在{label or '正文'}中找到，请复核「{raw}」。"
 
 
+_FACT_KEY = re.compile(r"^([^｜|：:「」（(]+(?:[｜|][^｜|：:「」（(]+)?)[：:]\s*(.+)$")
+_FACT_CLEAR = r"(?:清除|移除|删除|删去|去掉|作废|失效)"
+_FACT_CLEAR_VALUE = {"清除", "移除", "删除", "删去", "去掉", "作废", "失效", "已清除", "已删除", "已失效"}
+
+
+def _record_value(outline, key):
+    prefix = f"- {key}｜"
+    values = [line.strip()[len(prefix):] for line in split_record(outline)[1].splitlines()
+              if line.strip().startswith(prefix)]
+    if len(values) > 1:
+        raise ValueError(f"接续有多条{key}，请先核对。")
+    return values[0] if values else ""
+
+
+def _default_state(outline):
+    # 旧版自动记录的末句随断点一起更新，其他已核实的事实一直沿用。
+    point = _record_value(outline, "断点").rsplit("｜revision=", 1)[0].split("｜", 2)
+    if len(point) == 3:
+        return f"{point[1]}「{point[2]}」"
+    return ""
+
+
+def _fact_items(text):
+    return [part.strip() for part in re.split(r"[；;\r\n](?![^「」]*」)", text) if part.strip()]
+
+
+def _fact_key(text):
+    match = _FACT_KEY.match(text)
+    if not match:
+        return ""
+    return "｜".join(part.strip() for part in match[1].replace("|", "｜").split("｜"))
+
+
+def _matches_note(item, target, facts):
+    name = _fact_key(item)
+    if not facts and not name:
+        return target in item
+    return name == target or name.startswith(target + "｜")
+
+
+def _update_notes(outline, key, changes, mode, passages, expected, default=None):
+    """只用精确键或类别更新记录。旧式无键现状作为一个整体替换。"""
+    facts = key == "现状"
+    if mode == "clear" and not facts:
+        return None
+    if mode not in ("merge", "replace"):
+        raise ValueError(f"请核对{key}更新方式。")
+    existing = _record_value(outline, key)
+    if facts and existing == _default_state(outline):
+        existing = ""
+    text = (changes or "").strip()
+    if not text:
+        if not facts and changes is not None and mode == "replace":
+            return None
+        if facts and mode == "replace":
+            raise ValueError("整体替换现状时请提供 state。")
+        return existing or default
+    if text in ("清除", "清空", "清除全部", "清空全部", "删除全部"):
+        return None
+    if text.startswith("替换｜"):
+        text = text[len("替换｜"):].strip()
+        mode = "replace"
+        if not text:
+            raise ValueError(f"请提供替换后的{key}。")
+    parts = _fact_items(text)
+    if not parts:
+        raise ValueError(f"{key}为空，请核对。")
+    if any(part.startswith("清除｜") for part in parts):
+        mode = "merge"
+    items = _fact_items(existing) if mode == "merge" else []
+    seen = set()
+    for part in parts:
+        subject = _fact_key(part)
+        clear = re.match(rf"^{_FACT_CLEAR}(?:全部|所有|现状)?(?:[｜|：:](.*))?$", part)
+        inline = _FACT_KEY.match(part)
+        if clear or (subject and inline[2].strip().rstrip("。.!！") in _FACT_CLEAR_VALUE):
+            target = clear.group(1).strip() if clear and clear.group(1) else subject
+            if target in ("", "全部", "所有", "现状"):
+                items = []
+            else:
+                items = [item for item in items if not _matches_note(item, target, facts)]
+            continue
+        quotes = _CITATION.findall(part)
+        if facts and not quotes:
+            raise ValueError(f"新事实须注明章号和逐字引文（第N章「原句」）：{part[:60]}")
+        if any(not label for label, _ in quotes) or part.count("「") != len(quotes) or part.count("」") != len(quotes):
+            raise ValueError(f"{key}引文须注明章号并成对使用「」：{part[:60]}")
+        for warning in _quote_warnings(part, passages, expected):
+            raise ValueError(warning)
+        if subject and subject in seen:
+            raise ValueError(f"{key}有重复条目：{subject}。")
+        if subject or (facts and subject not in seen):
+            items = [item for item in items if _fact_key(item) != subject]
+        seen.add(subject)
+        items.append(part)
+    return "；".join(items) or None
+
+
 def inspect_progress(text, outline, expected=None, *, language="zh", tail_chars=0):
     """旧稿计划不明时只查现有章节。record_matches 核对正文指纹、章节和末句。"""
     if not isinstance(tail_chars, int) or tail_chars < 0:
         raise ValueError("章尾长度应为非负整数。")
-    if expected is None:
-        expected = _planned_chapters(outline)
+    expected, plan_issues = _plan_report(outline, expected)
+    if expected is None and not text.strip():
+        plan_issues.append("大纲缺少计划章数，请核对分章计划。")
     result, passages = _inspect_story(text, expected, language, draft=True)
+    result["issues"] = plan_issues + result["issues"]
     if tail_chars:
         result["tail"] = passages[-1][1][-tail_chars:] if passages else ""
     result["expected"] = expected
@@ -495,6 +675,126 @@ def chapter_page(text, chapter, *, offset=0, limit=4000):
     }
 
 
+def _paragraph_tail(prose, *, minimum=600, maximum=1200):
+    if len(prose) <= maximum:
+        return prose, False
+    pattern = re.compile(r"\n[ \t]*\n+") if re.search(r"\n[ \t]*\n", prose) else re.compile(r"\n+")
+    blocks = []
+    start = 0
+    for match in pattern.finditer(prose):
+        if prose[start:match.start()].strip():
+            blocks.append(start)
+        start = match.end()
+    if prose[start:].strip():
+        blocks.append(start)
+    chosen = len(prose)
+    for start in reversed(blocks):
+        if len(prose) - start > maximum:
+            break
+        chosen = start
+        if len(prose) - chosen >= minimum:
+            break
+    if len(prose) - chosen >= minimum:
+        return prose[chosen:], True
+    return prose[-maximum:], True
+
+
+def chapter_tail(text, *, minimum=600, maximum=1200):
+    """自上章末尾向前按完整段落取 600～1200 字符；短章返回全文。"""
+    _, passages = _inspect_story(text, None, "zh", draft=True)
+    if not passages:
+        return {"text": "", "truncated": False, "chapter": None}
+    section, prose = passages[-1]
+    tail, truncated = _paragraph_tail(prose, minimum=minimum, maximum=maximum)
+    return {"text": tail, "truncated": truncated, "chapter": section}
+
+
+def story_sections(text):
+    """按实际二级标题核对合订本，保留番外及重复标题的次数。"""
+    labels = []
+    for title in re.findall(r"(?m)^##[ \t]+(.+)$", _markdown(text, [], [])):
+        number = _chapter_number(title)
+        labels.append(f"第{number}章" if number else title.strip())
+    return labels
+
+
+def chapter_revisions(text):
+    """返回合订本各章可见正文指纹，供单文件摘要核对是否过期。"""
+    _, passages = _inspect_story(text, None, "zh", draft=True)
+    revisions = {}
+    for number, prose in passages:
+        if type(number) is int and number not in revisions:
+            revisions[number] = _revision(prose)
+    return revisions
+
+
+def _excerpt_anchor(query, prose):
+    text = re.sub(rf"{_CHAPTER_LABEL}|[，。、；：！？!?,.：:；\s「」…—\-]", "", query or "")
+    text = re.sub(r"第[^章]{1,6}章", "", text)
+    stop = {"这一章", "上一章", "本章", "前文", "情节", "内容", "故事", "时候", "已经",
+            "一个", "没有", "什么", "怎么", "结尾", "开头", "末尾", "最后", "提到", "出现"}
+    for size in range(min(12, len(text)), 1, -1):
+        for start in range(0, len(text) - size + 1):
+            piece = text[start:start + size]
+            if piece in stop or piece not in prose:
+                continue
+            if all(ch in "的了是在有和与及就也都还把被到说" for ch in piece):
+                continue
+            return piece
+    return ""
+
+
+def chapter_excerpt(text, chapter, query="", *, limit=1200):
+    """按章号取相关片段：可用“结尾/开头”或原句、关键词定位，其余可补读。"""
+    if isinstance(chapter, str):
+        chapter = _section_key(chapter, None)
+    if type(chapter) is not int or chapter < 1:
+        raise ValueError("请传入正整数章号。")
+    if limit < 1:
+        raise ValueError("页长应为正整数。")
+    _, passages = _inspect_story(text, None, "zh", draft=True)
+    matches = [prose for section, prose in passages if section == chapter]
+    if not matches:
+        raise ValueError(f"正文没有第{chapter}章，待写章请查大纲。")
+    if len(matches) > 1:
+        raise ValueError(f"正文中有重名章节（第{chapter}章），请核对标题。")
+    prose = matches[0]
+    if len(prose) <= limit:
+        return {"text": prose, "offset": 0, "next": None, "position": "full"}
+    windows = []
+    for match in re.finditer(_CHAPTER_LABEL, query or "", re.I):
+        if _chapter_number(match.group()) == chapter:
+            following = re.split(_CHAPTER_LABEL, query[match.end():match.end() + 90], maxsplit=1, flags=re.I)[0]
+            windows.append(match.group() + following)
+    window = "\n".join(windows) if windows else (query or "")
+    if re.search(r"结尾|末尾|末段|最后|末句|收尾|章尾|尾段|结束处", window):
+        tail, _ = _paragraph_tail(prose, minimum=min(600, limit), maximum=limit)
+        offset = len(prose) - len(tail)
+        return {"text": tail, "offset": offset, "next": None, "position": "tail"}
+    if re.search(r"开头|开篇|起初|起始|最初|章首|开头处", window):
+        return {"text": prose[:limit], "offset": 0, "next": limit if limit < len(prose) else None,
+                "position": "head"}
+    anchor = ""
+    for raw in re.findall(r"「([^「」]{2,})」", window):
+        plain = _plain_text(raw)
+        if plain and plain in prose:
+            anchor = plain
+            break
+    if not anchor:
+        anchor = _excerpt_anchor(window, prose)
+    if anchor:
+        position = prose.find(anchor)
+        start = max(0, min(position - limit // 3, len(prose) - limit))
+        if position + len(anchor) > start + limit:
+            start = max(0, position + len(anchor) - limit)
+        end = min(len(prose), start + limit)
+        return {"text": prose[start:end], "offset": start,
+                "next": end if end < len(prose) else None, "position": "match", "anchor": anchor}
+    tail, _ = _paragraph_tail(prose, minimum=min(600, limit), maximum=limit)
+    offset = len(prose) - len(tail)
+    return {"text": tail, "offset": offset, "next": None, "position": "tail"}
+
+
 def _references(text):
     for label in re.findall(_CHAPTER_LABEL, text, re.I):
         yield _chapter_number(label)
@@ -519,10 +819,14 @@ def chapter_preferences(text, number):
 
 
 def _active_clues(text, plan, number):
-    # 优先取本章要用、或本章计划点名的旧章线索。保留未标章号的短记录。
+    # 优先取本章要用、或本章计划点名的旧章线索。保留仍有效的约束与未标章号的短记录。
     related = {number}.union(_references(plan))
     selected = []
     other = []
+    constraint = (
+        r"不得|不能|不可|禁止|之前|以前|章前|尚未|仍在|一直|必须|须|只能|只有|仅|"
+        r"才|等到|留到|直到|暂不|先不|先别|方可|要等|要到|并未|还没|仍|保持|不能提前|不可提前|别"
+    )
     for clue in re.split(r"[；;](?![^「」]*」)", text):
         clue = clue.strip()
         if not clue:
@@ -530,7 +834,7 @@ def _active_clues(text, plan, number):
         refs = set(_references(clue))
         if related.intersection(refs):
             selected.append(clue)
-        elif re.search(r"不得|不能|禁止|之前|以前|章前|尚未|仍在|一直", clue):
+        elif re.search(constraint, clue):
             selected.append(clue)
         elif "已回收" not in clue and not any(ref > number for ref in refs if ref):
             other.append(clue)
@@ -540,8 +844,146 @@ def _active_clues(text, plan, number):
     return clues
 
 
-def chapter_material(story, outline, resume):
-    """按章取计划和接续。缺少逐字引文时，随附至多两处相关原文。"""
+_SUMMARY_LIMIT = 500
+
+
+def parse_summaries(text):
+    """读取 summaries.md，返回 {章号: 摘要}。缺失或旧行格式也兼容。"""
+    summaries = {}
+    if not text:
+        return summaries
+    current = None
+    buf = []
+
+    def flush():
+        nonlocal current, buf
+        if current is not None:
+            value = " ".join(" ".join(buf).split())
+            if value:
+                summaries[current] = value
+        current = None
+        buf = []
+
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        heading = re.match(r"^[ \t]*##[ \t]+(.+?)[ \t]*$", line)
+        if heading:
+            flush()
+            current = _chapter_number(heading[1].strip())
+            continue
+        if current is None:
+            inline = re.match(rf"^[ \t]*[-*][ \t]*({_CHAPTER_LABEL})[ \t]*[｜:：][ \t]*(.+)$", line, re.I)
+            if inline:
+                number = _chapter_number(inline[1])
+                value = inline[2].strip()
+                if number and value:
+                    summaries[number] = value
+            continue
+        buf.append(line)
+    flush()
+    return summaries
+
+
+def update_summary(text, number, summary, revision=None):
+    """按章更新 summaries.md，保留其他章节与原有说明。摘要为空时移除该章。"""
+    if type(number) is not int or number < 1:
+        raise ValueError("章号应为正整数。")
+    value = " ".join(str(summary or "").split())
+    if len(value) > _SUMMARY_LIMIT:
+        raise ValueError(f"每章摘要应简短，不超过 {_SUMMARY_LIMIT} 字。")
+    if value.startswith("## "):
+        raise ValueError("请只提交本章摘要正文。")
+    heading = f"## 第{number}章"
+    if revision:
+        heading += f" <!-- revision={revision} -->"
+    source = text or ""
+    newline = "\r\n" if "\r\n" in source else "\n"
+    lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n") if source else []
+    heading_re = re.compile(r"^[ \t]*##[ \t]+(.+?)[ \t]*$")
+    section_re = re.compile(r"^[ \t]*##[ \t]")
+    inline_re = re.compile(rf"^[ \t]*[-*][ \t]*({_CHAPTER_LABEL})[ \t]*[｜:：][ \t]*(.+?)[ \t]*$", re.I)
+    start = None
+    end = None
+    for index, line in enumerate(lines):
+        match = heading_re.match(line)
+        inline = inline_re.match(line)
+        if match:
+            current = _chapter_number(match[1].strip())
+            if current != number:
+                continue
+            if start is not None:
+                raise ValueError(f"摘要有多条第{number}章，请先核对。")
+            start = index
+            end = next((j for j in range(index + 1, len(lines)) if section_re.match(lines[j])), len(lines))
+        elif inline and _chapter_number(inline[1]) == number:
+            if start is not None:
+                raise ValueError(f"摘要有多条第{number}章，请先核对。")
+            start = index
+            end = index + 1
+    if start is not None:
+        if value:
+            lines[start:end] = [heading, value]
+        else:
+            cut_end = end
+            while cut_end > start and cut_end == len(lines) and lines[cut_end - 1] == "":
+                cut_end -= 1
+            del lines[start:cut_end]
+    elif value:
+        if not lines:
+            lines = ["# 分章摘要", ""]
+        else:
+            while lines and lines[-1] == "":
+                lines.pop()
+            if lines:
+                lines.append("")
+        lines.extend([heading, value])
+    else:
+        return source or None
+    while lines and lines[-1] == "":
+        lines.pop()
+    has_chapter = any(
+        (match := heading_re.match(line)) and _chapter_number(match[1].strip()) for line in lines
+    )
+    if not has_chapter:
+        preamble = [line for line in lines if line.strip() and not line.startswith("# ")]
+        if not preamble:
+            return None
+    return newline.join(lines) + newline
+
+
+def summary_issues(text, written_numbers=None, expected=None):
+    issues = []
+    if not text or not text.strip():
+        return issues
+    heading_re = re.compile(r"^[ \t]*##[ \t]+(.+?)[ \t]*$")
+    inline_re = re.compile(rf"^[ \t]*[-*][ \t]*({_CHAPTER_LABEL})[ \t]*[｜:：][ \t]*(.+?)[ \t]*$", re.I)
+    seen = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        match = heading_re.match(line)
+        if match:
+            number = _chapter_number(match[1].strip())
+            if number is not None:
+                seen.append(number)
+            continue
+        inline = inline_re.match(line)
+        if inline:
+            number = _chapter_number(inline[1])
+            if number is not None:
+                seen.append(number)
+    duplicates = sorted({n for n in seen if seen.count(n) > 1})
+    if duplicates:
+        issues.append("摘要重号：" + "、".join(f"第{n}章" for n in duplicates) + "重复。")
+    for number, value in sorted(parse_summaries(text).items()):
+        if written_numbers is not None and number not in written_numbers:
+            issues.append(f"第{number}章摘要没有对应正文，请核对。")
+        if expected is not None and number > expected:
+            issues.append(f"第{number}章摘要越界，超出计划章数 {expected}。")
+        if len(value) > _SUMMARY_LIMIT:
+            issues.append(f"第{number}章摘要过长（{len(value)} 字），应不超过 {_SUMMARY_LIMIT} 字。")
+    return issues
+
+
+def chapter_material(story, outline, resume, summaries=None, request=""):
+    """按章取计划、接续与摘要。缺少逐字引文时，按位置或关键词附上至多两处原文。"""
     if not resume or resume["kind"] != "pending":
         return {"outline": outline[:1600]}
 
@@ -572,14 +1014,33 @@ def chapter_material(story, outline, resume):
     following = next((line for line, chapter in plans if chapter == number + 1), "")
     if following:
         material["following"] = following[:600]
-    relevant = "\n".join([plan, *notes])
-    cited = {_chapter_number(label) for label, _ in _CITATION.findall(relevant) if label}
+    focus = "\n".join([request, plan])
+    relevant = "\n".join([focus, *notes])
+    if summaries:
+        selected = {}
+        refs = set(_references(relevant))
+        for ref in dict.fromkeys([*_references(focus), number - 1, *sorted(n for n in refs if n)]):
+            if not ref or ref >= number or len(selected) >= 3:
+                continue
+            value = summaries.get(ref)
+            if value:
+                selected[ref] = value
+        if selected:
+            material["summaries"] = selected
     sources = {}
+    explicit = set(_references(focus))
+    cited = {_chapter_number(label) for label, _ in _CITATION.findall(relevant) if label}
     for ref in _references(relevant):
-        if not ref or ref >= number - 1 or ref in cited or ref in sources:
+        if not ref or ref >= number or ref in sources or (ref in cited and ref not in explicit):
             continue
-        page = chapter_page(story, ref, limit=1200)
-        sources[ref] = {"text": page["text"], "next": page["next"]}
+        query = focus if ref in explicit else relevant
+        page = chapter_excerpt(story, ref, query=query, limit=1200)
+        if ref == number - 1 and page["position"] in ("tail", "full"):
+            continue
+        sources[ref] = {
+            "text": page["text"], "next": page["next"],
+            "offset": page.get("offset", 0), "position": page.get("position", "head"),
+        }
         if len(sources) == 2:
             break
     if sources:
@@ -601,34 +1062,38 @@ def split_record(outline):
 
 
 def _update_record(outline, fields):
-    """只替换接续区的指定行，保留其他文字、批注和换行。"""
+    """只替换或删除接续区的指定行，保留其他文字、批注和换行。"""
     newline = "\r\n" if "\r\n" in outline else "\n"
     lines = outline.splitlines(keepends=True)
-    headings = [i for i, line in enumerate(lines) if line.strip() == "## 接续"]
-    if len(headings) > 1:
-        raise ValueError("大纲有多处接续，请先核对。")
-    if not headings:
-        if outline and not outline.endswith("\n"):
-            lines.append(newline)
-        lines.append("## 接续" + newline)
-    start = headings[0] + 1 if headings else len(lines)
-    end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
     for key, value in fields.items():
-        if "\n" in value or "\r" in value:
+        headings = [i for i, line in enumerate(lines) if line.strip() == "## 接续"]
+        if len(headings) > 1:
+            raise ValueError("大纲有多处接续，请先核对。")
+        if not headings:
+            if outline and lines and not lines[-1].endswith("\n"):
+                lines[-1] += newline
+            lines.append("## 接续" + newline)
+            headings = [len(lines) - 1]
+        start = headings[0] + 1
+        end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
+        if value is not None and ("\n" in value or "\r" in value):
             raise ValueError(f"{key} 需要写在一行内。")
         prefix = f"- {key}｜"
         matches = [i for i in range(start, end) if lines[i].strip().startswith(prefix)]
         if len(matches) > 1:
             raise ValueError(f"接续有多条{key}，请先核对。")
+        if value is None:
+            if matches:
+                del lines[matches[0]]
+            continue
         if matches:
             i = matches[0]
             ending = lines[i][len(lines[i].rstrip("\r\n")):]
             lines[i] = prefix + value + ending
         else:
-            if not lines[end - 1].endswith("\n"):
+            if end > 0 and not lines[end - 1].endswith("\n"):
                 lines[end - 1] += newline
             lines.insert(end, prefix + value + newline)
-            end += 1
     return "".join(lines)
 
 
@@ -655,7 +1120,8 @@ def _separate_notes(chapter, state, clues):
     state = notes.get("state", state)
     clues = notes.get("clues", clues)
     # 主编可能照抄大纲的字段名。每项只保留一份前缀，分行记录仍由 _update_record 拒绝。
-    state = re.sub(r"^[ \t]*(?:-[ \t]*)?现状｜[ \t]*", "", state)
+    if state is not None:
+        state = re.sub(r"^[ \t]*(?:-[ \t]*)?现状｜[ \t]*", "", state)
     if clues is not None:
         clues = re.sub(r"^[ \t]*(?:-[ \t]*)?伏笔｜[ \t]*", "", clues)
     return "\n".join(lines), state, clues
@@ -667,12 +1133,19 @@ def chapter_separator(base, newline):
     return newline if base.endswith(newline) else newline * 2
 
 
-def prepare_chapter(story, outline, name, chapter, *, state="", clues=None, language="zh"):
+def _last_sentence(prose):
+    last_line = prose.splitlines()[-1]
+    start = max((m.end() for m in _SENTENCE_END.finditer(last_line) if m.end() < len(last_line)), default=0)
+    return last_line[start:]
+
+
+def prepare_chapter(story, outline, name, chapter, *, state=None, clues=None, language="zh",
+                    state_mode="merge", clues_mode="replace"):
     """在内存中验证一章新稿，生成与之匹配的大纲和交付数据。"""
     before = inspect_progress(story, outline, language=language)
     point = before["resume"]
     if before["issues"] or not point or point["kind"] != "pending":
-        raise ValueError("请核对计划章数、缺章、断句或完稿状态。")
+        raise ValueError(before["issues"][0] if before["issues"] else "请核对计划章数、缺章、断句或完稿状态。")
     if before["recorded_status"] in ("待审稿", "已完稿"):
         raise ValueError("已到审稿或完稿阶段，请先核对续写计划。")
     if before["record_matches"] is False or (before["total"] and before["record_matches"] is not True):
@@ -698,22 +1171,18 @@ def prepare_chapter(story, outline, name, chapter, *, state="", clues=None, lang
     if result["issues"] or result["incomplete"] or not passages or passages[-1][0] != number:
         raise ValueError(result["issues"][0] if result["issues"] else "请核对新增章的标题、正文和末句。")
 
-    last_line = passages[-1][1].splitlines()[-1]
-    start = max((m.end() for m in _SENTENCE_END.finditer(last_line) if m.end() < len(last_line)), default=0)
-    last = last_line[start:]
+    last = _last_sentence(passages[-1][1])
     pending = result["pending"]
     status = "创作中" if pending else "待审稿"
+    new_state = _update_notes(outline, "现状", state, state_mode, passages, before["expected"],
+                              default=f"第{number}章「{last}」")
     fields = {
         "断点": f"{status}｜第{number}章｜{last}｜revision={result['revision']}",
-        "现状": state or f"第{number}章「{last}」",
+        "现状": new_state,
         "下一场": f"第{pending[0]}章，按大纲接续" if pending else "顺读全文，核对结局和伏笔",
     }
-    if clues is not None:
-        fields["伏笔"] = clues
-    # 本次写入的引文必须可核对。沿用旧稿的伏笔疑点随回执提示，留给主编核实。
-    for key in ("现状", "伏笔"):
-        for warning in _quote_warnings(fields.get(key, ""), passages, before["expected"]):
-            raise ValueError(warning)
+    if clues is not None or clues_mode == "clear":
+        fields["伏笔"] = _update_notes(outline, "伏笔", clues, clues_mode, passages, before["expected"])
     updated = _update_record(outline, fields)
     checked = inspect_progress(after, updated, language=language)
     if not checked["record_matches"]:
@@ -726,6 +1195,41 @@ def prepare_chapter(story, outline, name, chapter, *, state="", clues=None, lang
         "chapter": number, "added": checked["total"] - before["total"], "total": checked["total"],
         "status": status, "next": pending[0] if pending else None, "last": last,
         "warnings": warnings[:3],
+    }
+
+
+def rebuild_record(story, outline, *, language="zh"):
+    """手工改稿后重建断点，旧版自动记录的末句随之更新。"""
+    planned, issues = _plan_report(outline)
+    if issues:
+        raise ValueError(issues[0])
+    result, passages = _inspect_story(story, planned, language, draft=True)
+    if result["issues"]:
+        raise ValueError(result["issues"][0])
+    if not passages or result["incomplete"]:
+        raise ValueError("请先核对空章、占位或截断的末句。")
+    section, prose = passages[-1]
+    label = f"第{section}章" if isinstance(section, int) else str(section)
+    last = _last_sentence(prose)
+    status = _record_value(outline, "断点").partition("｜")[0]
+    if status in ("待审稿", "已完稿") and result["pending"]:
+        raise ValueError("接续记录显示已写到结局，请先核对缺失的末章。")
+    if status != "已完稿" and (planned or status != "待审稿"):
+        status = "创作中" if result["pending"] or planned is None else "待审稿"
+    fields = {"断点": f"{status}｜{label}｜{last}｜revision={result['revision']}"}
+    previous_tail = _default_state(outline)
+    if previous_tail and _record_value(outline, "现状") == previous_tail:
+        fields["现状"] = f"{label}「{last}」"
+    updated = _update_record(outline, fields)
+    checked = inspect_progress(story, updated, language=language)
+    if not checked["record_matches"]:
+        raise ValueError("接续断点核对失败。")
+    for note in checked["warnings"]:
+        if note.startswith("接续引文"):
+            raise ValueError(note + "请修正后再同步。")
+    return updated, {
+        "status": status, "chapter": section, "label": label, "last": last,
+        "revision": result["revision"], "warnings": checked["warnings"],
     }
 
 

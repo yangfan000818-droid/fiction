@@ -39,10 +39,30 @@ interface Chapter {
     name: string;
     version: string;
     number: number;
+    start: number;
     stop: number | null;
     plan: string;
     following: string;
     material: string;
+}
+
+interface CheckResult {
+    chapter: number;
+    added: number;
+    total: number;
+    status: string;
+    next: number | null;
+    last: string;
+    warnings: string[];
+}
+
+interface Candidate {
+    chapter: Chapter;
+    text: string;
+    request: string;
+    kind: "draft" | "revise";
+    check: CheckResult;
+    writerMeta: SubagentMeta;
 }
 
 interface Draft {
@@ -53,6 +73,7 @@ interface Draft {
     text: string;
     length: number;
     reviewText: string;
+    pendingRevision?: string;
 }
 
 interface Batch {
@@ -62,9 +83,11 @@ interface Batch {
     saved: number;
     added: number;
     phase: "writing" | "revised" | "held" | "done" | "review";
+    instruction: string;
 }
 
 interface ChapterDetails {
+    name?: string;
     batchId?: string;
     savedGroup?: string;
     draftGroup?: string;
@@ -72,46 +95,113 @@ interface ChapterDetails {
     keep?: boolean;
 }
 
-// 仅处理 Pi 提供的请求副本。最近两章保留回执，历史纯工具轮次按调用与结果成对移出。
+function isReviewPass(text: string): boolean {
+    return /^通过[。.!！\s，,：:;；]*(?:(?:无|没有(?:任)?何?)(?:实质)?问题[。.!！\s]*)?$/.test(text.trim());
+}
+
+function hasPositiveWritingCue(text: string): boolean {
+    const writing = /(?:继续写|接着写|续写|顺接|再写|重写|写到(?:第|结局|完)|写完|写(?:下一?章|第|到|完|至)|写[0-9零一二两三四五六七八九十百]+章)/;
+    const negative = /^(?:先)?(?:别|不要|暂不|禁止|勿)(?:再)?/;
+    return text.split(/[，,。；;！!]/).some(clause => {
+        const trimmed = clause.trim();
+        return trimmed.length > 0 && !negative.test(trimmed) && writing.test(trimmed);
+    });
+}
+
+function isReadOnlyPrompt(text: string): boolean {
+    const trimmed = text.trim();
+    if (/^(?:先)?(?:暂停|停一下|先停|停)(?:一下|一会儿?|吧)?(?:[，,。；;！!？?\s]|$)/.test(trimmed)) return true;
+    if (/^(?:查|查看|看)?进度[。！!.？?]*$/.test(trimmed)) return true;
+    if (/只讨论|仅讨论|只聊|只查询|只读|只看|只审稿|单独审稿|先看看|(?:暂不|先不|不要?|别|禁止)(?:保存|落盘|覆盖)|(?:暂不|先不|不要?|别)(?:改稿|动稿|改文件)/.test(trimmed)) {
+        return true;
+    }
+    const discussion =
+        /(?:^|[，,。；;！!])\s*(?:帮我|请|先|继续|深度|仔细|再|单独|只)?(?:讨论|分析|审核|审查|审稿|点评|评估|检查|看看)/;
+    if (discussion.test(trimmed) && !hasPositiveWritingCue(trimmed)) return true;
+    if (/^(?:先)?(?:别|不要|暂不)(?:动|改|继续写|写)(?!到|至|完|第)/.test(trimmed)
+        && !hasPositiveWritingCue(trimmed)) {
+        return true;
+    }
+    if (/写完(?:了)?(?:吗|么|没|没有)|写到哪|写到第几章|写了几章/.test(trimmed)) return true;
+    return /查(?:一下)?进度|查看进度|看进度|进度(?:查询|如何|怎么样|怎样|多少|到哪|呢|？|\?)|写到哪(?:儿|里)?(?:了|呢|？|\?|$)|查到哪|目前(?:写到|进度)|现在(?:写到|进度)|当前进度/.test(trimmed);
+}
+
+function isResumePrompt(text: string): boolean {
+    const trimmed = text.trim();
+    if (/^(?:继续|接着)(?:写|修改|修|改)?[。！!.\s]*$/.test(trimmed)) return true;
+    if (/^(?:继续|接着)?(?:写)?[，,\s]*按(?:刚才|上次|之前|上面)?(?:的)?(?:意见|要求|审稿意见)(?:再)?(?:修(?:改|一轮)?|改)[。！!.\s]*$/.test(trimmed)) {
+        return true;
+    }
+    if (/^继续(?:写)?[，,\s]*(?:按|照)(?:刚才|上次|之前|上面)?(?:的)?(?:意见|要求|审稿意见)(?:再)?修(?:改|一轮)?[。！!.\s]*$/.test(trimmed)) {
+        return true;
+    }
+    if (/^(?:继续|接着)(?:写)?[，,\s]*(?:直到|到|至)?第?[0-9零一二两三四五六七八九十百]+章[。！!.\s]*$/.test(trimmed)) {
+        return true;
+    }
+    return /^(?:继续|接着)(?:写)?[，,\s]*(?:直到|到|写到)?(?:结局|完)[。！!.\s]*$/.test(trimmed);
+}
+
+function hasExplicitScope(text: string): boolean {
+    const cleaned = text.replace(/\s+/g, "");
+    return /第[0-9零一二两三四五六七八九十百]+|章|直到|直至|写到|到第|结局|全篇|全文|剩余|剩下|写完/.test(cleaned);
+}
+
+// 只精简模型请求副本。先找已保存组，再成对移出旧工具调用及结果，保留同轮说明与其他工具。
 function chapterContext({ messages }: ContextEvent) {
+    const works = new Map<string, string>();
+    const calls = new Map<string, number>();
+    for (const [i, message] of messages.entries()) {
+        if (message.role === "assistant") {
+            for (const part of message.content) {
+                if (part.type === "toolCall" && part.name === "fiction_chapter") calls.set(part.id, i);
+            }
+        }
+        if (message.role !== "toolResult" || message.toolName !== "fiction_chapter" || message.isError) continue;
+        const details = message.details as ChapterDetails | undefined;
+        const group = details?.draftGroup ?? details?.savedGroup;
+        if (!group) continue;
+        // 旧版回执没有 name，从同组草稿标题取书名。
+        const name = details?.name ?? contentText(message.content, "").match(/^《([^》\n]+)》/)?.[1];
+        if (name) works.set(group, name);
+    }
     const recent = new Map<string, number>();
     const saved = new Set<string>();
     const older = new Set<string>();
     const removed = new Set<number>();
-    let changed = false;
+    const output = messages.slice();
     for (let i = messages.length - 1; i >= 0; i--) {
         const message = messages[i];
         if (message.role !== "toolResult" || message.toolName !== "fiction_chapter" || message.isError) continue;
         const details = message.details as ChapterDetails | undefined;
-        if (!details) continue;
-        const { batchId, savedGroup, draftGroup, summary } = details;
-        if (savedGroup) {
-            saved.add(savedGroup);
-            if (batchId) {
-                const count = recent.get(batchId) ?? 0;
-                recent.set(batchId, count + 1);
-                if (count >= 2) older.add(savedGroup);
-            }
+        const group = details?.savedGroup ?? details?.draftGroup;
+        if (!group || !details) continue;
+        if (details.savedGroup) {
+            saved.add(group);
+            const work = works.get(group) ?? details.batchId ?? group;
+            const count = recent.get(work) ?? 0;
+            recent.set(work, count + 1);
+            if (count >= 2) older.add(group);
         }
-        const group = savedGroup ?? draftGroup;
-        if (!group || !saved.has(group)) continue;
-        const previous = messages[i - 1];
-        if (older.has(group) && !details.keep && previous?.role === "assistant") {
-            const calls = previous.content.filter(part => part.type === "toolCall");
-            const hasText = previous.content.some(part => part.type === "text" && part.text.trim());
-            if (!hasText && calls.length === 1 && calls[0].name === message.toolName && calls[0].id === message.toolCallId) {
-                removed.add(i - 1);
+        if (!saved.has(group)) continue;
+        const index = calls.get(message.toolCallId);
+        if (older.has(group) && !details.keep && index !== undefined && index < i) {
+            const prior = output[index];
+            if (prior.role === "assistant") {
+                const kept = prior.content.filter(part => part.type !== "toolCall" || part.id !== message.toolCallId);
+                if (kept.some(part => part.type !== "text" || part.text.trim().length > 0)) {
+                    output[index] = { ...prior, content: kept };
+                } else {
+                    removed.add(index);
+                }
                 removed.add(i);
                 continue;
             }
         }
-        if (draftGroup && summary) {
-            messages[i] = { ...message, content: [{ type: "text", text: summary }] };
-            changed = true;
+        if (details.draftGroup && details.summary) {
+            output[i] = { ...message, content: [{ type: "text", text: details.summary }] };
         }
     }
-    if (removed.size) return { messages: messages.filter((_, index) => !removed.has(index)) };
-    if (changed) return { messages };
+    if (saved.size) return { messages: output.filter((_, i) => !removed.has(i)) };
 }
 
 function hasStreamProgress(event: AgentEvent): boolean {
@@ -219,11 +309,19 @@ async function delegate(ctx: ExtensionContext, role: Role, task: string, signal?
 }
 
 // 稿件只经标准输入传递。校验和保存共用项目原有的 Python 规则。
-function manuscript(action: "chapter_packet" | "preview_chapter" | "append_chapter" | "work_version" | "read_chapter", args: object) {
+function manuscript(
+    action: "chapter_packet" | "preview_chapter" | "append_chapter" | "work_version"
+        | "read_chapter" | "list_works" | "check_work" | "sync_work",
+    args: object,
+) {
     const script = `import json, sys, versions
 try:
     args = json.load(sys.stdin)
     result = versions.${action}(**args)
+    if "${action}" == "list_works":
+        fields = ("total", "numbers", "expected", "recorded_status", "record_matches", "resume",
+            "issues", "missing", "incomplete", "warnings", "error")
+        result = {name: {key: data[key] for key in fields if key in data} for name, data in result.items()}
     print(json.dumps(result, ensure_ascii=False))
 except (ValueError, OSError) as error:
     print(json.dumps({"error": str(error)}, ensure_ascii=False))`;
@@ -232,7 +330,7 @@ except (ValueError, OSError) as error:
         input: JSON.stringify(args),
         encoding: "utf8",
     }));
-    if (result.error) throw new Error(result.error);
+    if (typeof result.error === "string") throw new Error(result.error);
     return result;
 }
 
@@ -301,13 +399,19 @@ function isReadOnlyBash(command: unknown): boolean {
 
 export default function fiction(pi: ExtensionAPI) {
     let draft: Draft | undefined;
+    let candidate: Candidate | undefined;
     let prompt = "";
     let batch: Batch | undefined;
+    let readOnlyTurn = false;
+    let resumeText = "";
 
     function reset() {
         draft = undefined;
+        candidate = undefined;
         batch = undefined;
         prompt = "";
+        readOnlyTurn = false;
+        resumeText = "";
     }
     pi.on("session_start", reset);
     pi.on("session_tree", reset);
@@ -316,19 +420,34 @@ export default function fiction(pi: ExtensionAPI) {
     pi.on("message_start", ({ message }) => {
         if (message.role !== "user") return;
         // 等用户消息实际进入对话时再切换范围，兼顾写作中插入的暂停和后续指令。
-        prompt = contentText(message.content, "").trim();
-        if (batch && batch.phase !== "done" && batch.phase !== "review" && /^继续[。！!.]*$/.test(prompt)) {
+        const text = contentText(message.content, "").trim();
+        if (batch && batch.phase !== "done" && batch.phase !== "review" && isResumePrompt(text)) {
             prompt = "";
-            batch.phase = "writing";
+            readOnlyTurn = false;
+            resumeText = text;
+            if (batch.phase === "held") batch.phase = "writing";
+            return;
         }
+        prompt = text;
+        resumeText = "";
+        // /chapter 会把提示模板原文送入会话，模板中的只读提醒不是作者指令。
+        readOnlyTurn = !text.startsWith("按 AGENTS.md 担任主编，顺接一章") && isReadOnlyPrompt(text);
     });
     // 同一轮续写只经 save 同步正文和断点。新任务和全篇审读沿用宿主工具，草稿期间放行只读 bash 查证。
     pi.on("tool_call", event => {
-        if (prompt || !batch || batch.phase === "review") return;
         if (!["edit", "write", "bash", "powershell"].includes(event.toolName)) return;
-        if (batch.phase === "held") return { block: true, reason: "草稿待核，已暂停保存。", terminate: true };
+        const command = (event.input as { command?: unknown } | undefined)?.command;
+        if (readOnlyTurn) {
+            if (event.toolName === "bash" && isReadOnlyBash(command)) return;
+            return { block: true, reason: "本轮只讨论或查询，不修改文件。" };
+        }
+        if (batch?.phase === "held") {
+            return { block: true, reason: "草稿待核，已暂停保存。", terminate: true };
+        }
+        if (prompt && !draft && !candidate) return;
+        if (!batch || batch.phase === "review") return;
         if (batch.phase !== "done" && event.toolName === "bash"
-            && isReadOnlyBash((event.input as { command?: unknown } | undefined)?.command)) {
+            && isReadOnlyBash(command)) {
             return;
         }
         const reason = batch.phase === "done"
@@ -356,49 +475,84 @@ export default function fiction(pi: ExtensionAPI) {
     pi.registerTool({
         name: "fiction_chapter",
         label: "小说分章",
-        promptSnippet: "续写小说，自动选作取材、执笔、审稿，主编按编号保存",
-        description: "分章续写。draft 自动取下一章材料、执笔、计数、独立审稿。read 按章补读前文。主编核实后用 save 保存，确需修改时用 revise 退修复审。",
+        promptSnippet: "续写小说，按范围取材、执笔、审稿，主编按编号保存，可核对同步",
+        description: "分章续写。draft 按用户范围和磁盘下一章取本章材料、执笔、计数、独立审稿；审稿失败重试只复审缓存候选。read 按章补读。主编核实后用 save 保存，确需修改用 revise 退修。check 只读核对，sync 在手工改稿后同步断点与合订本。",
         promptGuidelines: [
-            "续写已有小说时直接调用 fiction_chapter 的 draft，自动选作并提取本章材料。查原文用 read 指定章号，查接续用 state.md，旧稿接续在 outline.md。",
-            "fiction_chapter 每次只处理一章。按保存回执确认本次剩余章数，达到范围后立即汇报。",
+            "续写已有小说时直接调用 fiction_chapter 的 draft，自动选作并提取本章材料。用户明确范围（只写一章/直到第N章/写第1章和第2章等）转成 start/stop/count，批次指示用 batch_request，单章要求用 request；范围与磁盘下一章不符会拒绝越序。",
+            "fiction_chapter 每次只处理一章。按保存回执确认本次剩余章数，达到范围后立即汇报。用户说“继续”“继续写”“继续，按刚才的意见修”承接暂停稿；只讨论、查进度或暂停时不得 save/revise。查进度用 progress。",
+            "state 只传变化项（按变化增量更新，支持“清除｜类别”），新事实必须附第N章「逐字原句」；省略 state 保留已有明确事实。clues 沿用或写仍有效的伏笔。",
+            "手工改稿后用 check 或 versions.check_work 核对结构、引文、末句、摘要与合订本，再用 sync 或 versions.sync_work 显式同步断点与合订本。",
         ],
         executionMode: "sequential",
         parameters: Type.Object({
-            action: Type.Enum(["draft", "read", "revise", "save"], { type: "string" }),
-            name: Type.Optional(Type.String({ description: "draft 或 read 时传作品目录名。续写中可省略。" })),
+            action: Type.Enum(["draft", "read", "revise", "save", "progress", "check", "sync"], { type: "string" }),
+            name: Type.Optional(Type.String({ description: "draft、read、check、sync 时传作品目录名。续写中可省略。" })),
             chapter: Type.Optional(Type.Integer({ minimum: 1, description: "read 时必填已写章号。" })),
             offset: Type.Optional(Type.Integer({ minimum: 0, description: "read 时续读同章的字符下标。" })),
-            request: Type.Optional(Type.String({ description: "本章特殊要求，或 revise 时的具体修法。" })),
+            request: Type.Optional(Type.String({ description: "本章特殊要求（与用户本轮范围指示分开），或 revise 时的具体修法。" })),
+            batch_request: Type.Optional(Type.String({ description: "首次 draft 时传作者要求全程遵守的指示，随每章派发。" })),
+            start: Type.Optional(Type.Integer({ minimum: 1, description: "draft 时可指定起始章，须等于磁盘下一章，否则拒绝越序。" })),
+            stop: Type.Optional(Type.Integer({ minimum: 1, description: "draft 时可指定截止章（含）；默认依用户范围或只写一章，不得超过计划章数。" })),
+            count: Type.Optional(Type.Integer({ minimum: 1, description: "draft 时可指定本次章数，与 start/stop 一致。" })),
             id: Type.Optional(Type.String({ description: "revise 和 save 必填最新草稿编号。" })),
-            state: Type.Optional(Type.String({ description: "保存时可填一行章末事实，附第N章「短原句」。省略字段名前缀。" })),
-            clues: Type.Optional(Type.String({ description: "伏笔变化时填一行，分号分隔，省略字段名前缀。「」仅引用已写正文，后续计划用概述。" })),
+            state: Type.Optional(Type.String({ description: "保存时填变化的事实，可多项以分号分隔：人物｜张三：在书房（第2章「原句」）；省略则保留已有明确事实；清除用“清除｜人物｜张三”或“清除｜物件”。新事实须附第N章「逐字原句」。" })),
+            state_mode: Type.Optional(Type.Enum(["merge", "replace"], { type: "string", description: "state 默认 merge 增量更新；replace 或 state 以“替换｜”开头时整体替换。" })),
+            clues: Type.Optional(Type.String({ description: "伏笔变化时填一行，分号分隔，省略字段名前缀。「」仅引用已写正文并注明章号；清除用“清除｜关键词”或 clues_mode=clear。" })),
+            clues_mode: Type.Optional(Type.Enum(["replace", "merge", "clear"], { type: "string", description: "clues 默认 replace；clear 清除伏笔；merge 按键名合并更新。" })),
+            summary: Type.Optional(Type.String({ description: "save 时填本章简短事实摘要（500字内），写入 summaries.md 供按需提取。" })),
+            expected_version: Type.Optional(Type.String({ description: "sync 必填，传 check 返回的 version。" })),
         }),
         async execute(_id, args, signal, update, ctx) {
             signal?.throwIfAborted();
+            const name = args.name ?? (prompt ? undefined : batch?.name);
+            if (args.action === "progress") {
+                const works = manuscript("list_works", {});
+                return response(JSON.stringify(works));
+            }
             if (args.action === "read") {
-                const name = args.name ?? batch?.name;
                 if (!name || !args.chapter) throw new Error("请指定作品名和已写章号。");
                 const page = manuscript("read_chapter", { name, chapter: args.chapter, offset: args.offset });
                 const label = "《" + name + "》第" + args.chapter + "章 · " + page.path;
                 const next = page.next === null ? "" : "\n本章有后文，续读传 offset=" + page.next + "。";
                 return response(label + "\n" + page.text + next, {
-                    draftGroup: !prompt && draft?.chapter.name === name ? draft.group : undefined,
+                    name,
+                    draftGroup: draft?.chapter.name === name ? draft.group : undefined,
                     summary: "已补读 " + label,
                 });
             }
-            if (/^(?:先)?(?:暂停|停一下|查进度|查看进度)[。！!.？?]*$/.test(prompt)) {
-                return response("当前暂停写作。查进度请用 versions.list_works()。");
+            if (args.action === "check") {
+                if (!name) throw new Error("请指定作品名。");
+                return response(JSON.stringify(manuscript("check_work", { name })), { name });
             }
-            const current = prompt ? undefined : batch;
-            const previous = prompt && args.action === "draft" ? undefined : draft;
+            if (readOnlyTurn) {
+                throw new Error("本轮只讨论、查询或暂停，草稿仍保留在当前会话。查进度用 progress。");
+            }
+            if (args.action === "sync") {
+                if (draft || candidate) throw new Error("尚有待审稿，请先核对草稿与磁盘版本。");
+                if (!name || !args.expected_version) throw new Error("请传作品名和 check 返回的 version。");
+                const report = manuscript("sync_work", { name, expected_version: args.expected_version });
+                return response(JSON.stringify(report), { name });
+            }
+            if (batch?.phase === "held") {
+                return { ...response("本章已退修一次，仍有待核问题。本轮到此为止，草稿仅保留在当前会话。"), terminate: true };
+            }
+            if (prompt && (draft || candidate)) {
+                const requested = prompt.match(/《([^》]+)》/)?.[1];
+                const explicit = args.action === "save" ? /保存|落盘|定稿/ : /退修|修改|修订|改|重写|调整/;
+                if (args.action === "draft" || !explicit.test(prompt) || (requested && requested !== batch?.name)) {
+                    throw new Error("当前有待审稿。请核对作品和进度，作者说“继续”可承接。");
+                }
+            }
+            const current = prompt && !draft && !candidate ? undefined : batch;
+            const previous = draft;
+            if (args.action === "save" && candidate) {
+                throw new Error("待审候选尚未完成复核，请再次 draft 只重新审稿。复核成功前不能保存。");
+            }
             if (args.action !== "draft" && (!previous || previous.id !== args.id)) {
                 throw new Error("草稿编号失效，请核对本会话最新草稿和磁盘进度。");
             }
-            if (args.action !== "draft" && args.name && args.name !== previous?.chapter.name) {
-                throw new Error("作品名与草稿不符，请核对。");
-            }
-            if (current?.phase === "held") {
-                return { ...response("本章已退修一次，仍有待核问题。本轮到此为止，草稿仅保留在当前会话。"), terminate: true };
+            if (args.action === "save" && previous?.pendingRevision) {
+                throw new Error("本轮还有暂停时保留的退修要求，不能直接保存旧稿。请先按原要求调用 revise。");
             }
             if (current?.phase === "done" || current?.phase === "review") {
                 return response("本次续写已完成。请停止派稿，按上次保存回执处理。");
@@ -406,24 +560,40 @@ export default function fiction(pi: ExtensionAPI) {
             if (current && args.name && args.name !== current.name) {
                 throw new Error("本次续写已选定《" + current.name + "》，请核对作品。");
             }
-            const reused = Boolean(current && previous && args.action !== "draft");
-            const chapter: Chapter = reused ? previous!.chapter :
-                manuscript("chapter_packet", { name: current?.name ?? args.name ?? previous?.chapter.name, request: prompt });
-            if (args.action !== "draft" && chapter.version !== previous?.chapter.version) {
-                draft = undefined;
-                throw new Error("正文或大纲已变化，请重新核对。");
-            }
-            if (args.action === "revise" && reused) {
-                const disk = manuscript("work_version", { name: chapter.name });
-                if (disk !== previous?.chapter.version) {
+            const resumeScope = current && hasExplicitScope(resumeText);
+            const pending = candidate?.chapter ?? previous?.chapter;
+            if (pending && (args.action !== "save" || resumeScope)) {
+                if (manuscript("work_version", { name: pending.name }) !== pending.version) {
                     draft = undefined;
+                    candidate = undefined;
                     throw new Error("正文或大纲已变化，请重新核对。");
                 }
             }
-            // 仅在首次取材时确定截止章。退修、保存失败、再次取材都沿用该范围。
-            batch = current ?? { id: randomUUID(), name: chapter.name, stop: chapter.stop, saved: 0, added: 0, phase: "writing" };
+            let chapter = pending;
+            if (!chapter || resumeScope) {
+                const focusText = args.action === "draft"
+                    ? [args.request, args.batch_request, current?.instruction, current ? "" : prompt || resumeText]
+                        .filter(Boolean).join("\n")
+                    : undefined;
+                chapter = manuscript("chapter_packet", {
+                    name: current?.name ?? args.name,
+                    request: resumeScope ? resumeText : (current ? "" : prompt),
+                    focus: focusText,
+                    start: args.start,
+                    stop: current && !resumeScope ? current.stop ?? undefined : args.stop,
+                    count: current && !resumeScope ? undefined : args.count,
+                }) as Chapter;
+                if (current && resumeScope) current.stop = chapter.stop;
+            }
+            // 批次要求与本章 request 分开，退修、审稿重试和版本冲突沿用同一批次。
+            const instruction = args.batch_request?.trim() ?? prompt.split(/[，,。；;\n]/)
+                .filter(line => /全程|每章|各章|所有章节|整部|全书|本批/.test(line)).join("；");
+            batch = current ?? {
+                id: randomUUID(), name: chapter.name, stop: chapter.stop, saved: 0, added: 0,
+                phase: "writing", instruction,
+            };
             prompt = "";
-            draft = previous;
+            resumeText = "";
             if (batch.stop !== null && chapter.number > batch.stop) {
                 batch.phase = "done";
                 return response("已到本次指定的第" + batch.stop + "章。请停止派稿，核对进度并汇报。");
@@ -434,14 +604,17 @@ export default function fiction(pi: ExtensionAPI) {
                     receipt = manuscript("append_chapter", {
                         name: chapter.name, expected_version: chapter.version,
                         chapter: previous.text, state: recordLine(args.state), clues: recordLine(args.clues),
+                        state_mode: args.state_mode, clues_mode: args.clues_mode, summary: args.summary,
                     });
                 } catch (error) {
                     if (error instanceof Error && error.message.includes("正文或大纲已变化")) {
                         draft = undefined;
+                        candidate = undefined;
                     }
                     throw error;
                 }
                 draft = undefined;
+                candidate = undefined;
                 batch.phase = "writing";
                 batch.saved++;
                 batch.added += receipt.added;
@@ -459,43 +632,75 @@ export default function fiction(pi: ExtensionAPI) {
                 // 完整末句保存在接续记录中，长句只在回执中显示末尾。
                 if (receipt.last.length > 80) receipt.last = "…" + receipt.last.slice(-80);
                 return response(progress + next + "\n" + JSON.stringify(receipt), {
-                    savedGroup: previous.group, batchId: batch.id,
+                    name: chapter.name, savedGroup: previous.group, batchId: batch.id,
                     keep: Boolean(receipt.warnings.length || receipt.backup),
                 });
             }
 
-            if (args.action === "draft" && previous?.chapter.version === chapter.version) {
+            const cached = candidate;
+            const revision = args.action === "revise" || cached?.kind === "revise" ? previous : undefined;
+            if (args.action === "draft" && !cached && previous) {
                 return response(previous.reviewText, {
-                    id: previous.id, draftGroup: previous.group, summary: "已复核第" + chapter.number + "章草稿。",
+                    id: previous.id, name: chapter.name, draftGroup: previous.group, stop: batch.stop,
+                    summary: "已复核第" + chapter.number + "章草稿。",
                 });
             }
-            const revision = args.action === "revise" ? previous : undefined;
-            if (revision && !args.request?.trim()) throw new Error("请指出需修订的原句和修法。");
+            const chapterRequest = revision?.request ?? cached?.request ?? args.request?.trim() ?? "";
+            const writerRequest = cached?.request ?? (revision
+                ? args.request?.trim() || revision.pendingRevision || ""
+                : chapterRequest);
+            if (revision && !writerRequest) throw new Error("请指出需修订的原句和修法。");
             if (revision && batch.phase === "revised") {
                 batch.phase = "held";
+                draft = { ...revision, pendingRevision: writerRequest };
                 return response("本章已退修一次，主编仍要求修改。已暂停保存，草稿 " + revision.id +
                     " 在当前会话中。请直接汇报待解决的问题和最后保存的进度。作者说“继续”可再修一轮。");
             }
-            const request = revision?.request ?? args.request ?? "";
             const heading = "## 第" + chapter.number + "章 章名";
             const originalHeading = revision?.text.match(/^## [^\r\n]+/)?.[0];
-            const brief = chapter.material + "\n作者本章要求：" + request;
-            const rewrite = revision ? "\n原稿实测 " + revision.length + " 字：\n" + revision.text +
-                "\n按以下意见修订，遵守大纲的停点和作者指定篇幅：\n" + args.request : "";
-            const writerRule = revision
-                ? "\n只返回这一章，保留原标题「" + (originalHeading ?? heading) + "」（除非修订意见明确要求改标题），另起段写正文。"
-                : "\n只返回这一章，以「" + heading + "」开头，替换章名（大纲已定章名时沿用），另起段写正文。默认约 700 字（通常 600～850 字），作者另有要求从其约定。";
-            update?.(response("执笔中 · 第" + chapter.number + "章"));
-            const written = await delegate(ctx, "writer", brief + rewrite + writerRule, signal);
-            const text = written.text;
-            if (/^\s*(?:state|clues)\s*=/m.test(text)) throw new Error("执笔稿夹带接续参数，请重新派稿。");
-            const check = manuscript("preview_chapter", {
-                name: chapter.name, expected_version: chapter.version, chapter: text,
-            });
-            update?.(response("独立审稿中 · 实测 " + check.added + " 字"));
-            const reviewed = await delegate(ctx, "reviewer", "待审正文：\n" + text + "\n核对材料：\n" + brief +
-                "\n本章实测 " + check.added + " 字。只报有原句依据的情节矛盾或偏离停点之处，限 150 字，无则答通过。", signal);
+            const brief = chapter.material + (batch.instruction ? "\n作者全程要求：" + batch.instruction : "") +
+                "\n作者本章要求：" + chapterRequest;
+            let text: string;
+            let check: CheckResult;
+            let writerMeta: SubagentMeta;
+            if (cached) {
+                text = cached.text;
+                check = cached.check;
+                writerMeta = cached.writerMeta;
+                update?.(response("复核审稿中 · 实测 " + check.added + " 字"));
+            } else {
+                const rewrite = revision ? "\n原稿实测 " + revision.length + " 字：\n" + revision.text +
+                    "\n按以下意见修订，遵守大纲的停点和作者指定篇幅：\n" + writerRequest : "";
+                const writerRule = revision
+                    ? "\n只返回这一章，保留原标题「" + (originalHeading ?? heading) + "」（除非修订意见明确要求改标题），另起段写正文。"
+                    : "\n只返回这一章，以「" + heading + "」开头，替换章名（大纲已定章名时沿用），另起段写正文。默认约 700 字（通常 600～850 字），作者另有要求从其约定。";
+                update?.(response("执笔中 · 第" + chapter.number + "章"));
+                const written = await delegate(ctx, "writer", brief + rewrite + writerRule, signal);
+                text = written.text;
+                writerMeta = written.meta;
+                if (/^\s*(?:state|clues)\s*=/m.test(text)) throw new Error("执笔稿夹带接续参数，请重新派稿。");
+                check = manuscript("preview_chapter", {
+                    name: chapter.name, expected_version: chapter.version, chapter: text,
+                });
+                candidate = {
+                    chapter, text, request: writerRequest,
+                    kind: revision ? "revise" : "draft",
+                    check, writerMeta,
+                };
+                update?.(response("独立审稿中 · 实测 " + check.added + " 字"));
+            }
+            let reviewed: { text: string; meta: SubagentMeta };
+            try {
+                reviewed = await delegate(ctx, "reviewer", "待审正文：\n" + text + "\n核对材料：\n" + brief +
+                    (revision ? "\n修订要求：\n" + writerRequest : "") +
+                    "\n本章实测 " + check.added + " 字。只报有原句依据的情节矛盾或偏离停点之处，限 150 字，无则答通过。", signal);
+            } catch (error) {
+                const reason = error instanceof Error ? error.message : String(error);
+                throw new Error("独立审稿失败，第" + chapter.number + "章候选已缓存，未保存也未计数；再次 draft 只重新审稿。" + reason);
+            }
+            candidate = undefined;
             const review = reviewed.text;
+            const passed = isReviewPass(review);
             const lengthNote = (check.added > 850 || check.added < 600)
                 ? ["篇幅提示：本章实测 " + check.added + " 字，偏离默认 600～850 字常规区间；如无作者指定篇幅或高潮需要，可在退修时顺带收紧，勿仅因小幅偏差反复退修。"]
                 : [];
@@ -510,17 +715,21 @@ export default function fiction(pi: ExtensionAPI) {
                     ? "已经退修一轮。仍有关键矛盾时暂停并说明。"
                     : "退修时以本章计划和作者要求为准，合并确证的问题一次 revise。"),
             ].join("\n");
-            draft = { id, group: revision?.group ?? randomUUID(), chapter, request, text, length: check.added, reviewText };
+            draft = {
+                id, group: revision?.group ?? randomUUID(), chapter, request: chapterRequest,
+                text, length: check.added, reviewText,
+            };
             batch.phase = revision ? "revised" : "writing";
             return response(reviewText, {
                 id,
-                draftGroup: draft.group,
-                keep: review !== "通过",
+                name: chapter.name,
+                draftGroup: draft.group, stop: batch.stop,
+                keep: !passed || check.warnings.length > 0 || lengthNote.length > 0,
                 summary: "《" + chapter.name + "》第" + chapter.number + "章" + (revision ? "退修稿" : "初稿") +
-                    "已审，见保存回执。" + (review === "通过" ? "" : review.slice(0, 180)),
+                    "已审，见保存回执。" + [passed ? "" : review, ...check.warnings, ...lengthNote].filter(Boolean).join("\n"),
                 chapter: chapter.number,
                 length: check.added,
-                subagents: [written.meta, reviewed.meta],
+                subagents: [writerMeta, reviewed.meta],
             });
         },
     });
